@@ -1,0 +1,58 @@
+name: Build & Release CNT Pick EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout ma nguon
+        uses: actions/checkout@v4
+
+      - name: Cai dat Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Cai thu vien va PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Dong bo phien ban tu Git tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v?(\d+)\.(\d+)\.(\d+)$') {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+            $verStr = "$maj.$min.$pat"
+            $verTuple = "($maj, $min, $pat, 0)"
+            (Get-Content raw_engine.py -Raw) -replace 'APP_VERSION_STR = "[^"]+"', "APP_VERSION_STR = `"$verStr`"" | Set-Content raw_engine.py -Encoding UTF8
+            (Get-Content build_cnt_pick.py -Raw) -replace 'APP_VERSION = \([^)]+\)', "APP_VERSION = $verTuple" | Set-Content build_cnt_pick.py -Encoding UTF8
+            Write-Output "Synced CNT Pick version -> $verStr $verTuple"
+          }
+
+      - name: Dong goi CNT Pick.exe
+        run: python build_cnt_pick.py
+
+      - name: Luu file EXE de tai thu
+        uses: actions/upload-artifact@v4
+        with:
+          name: CNT-Pick-Windows-EXE
+          path: dist/*.exe
+
+      - name: Tu dong tao GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
+          generate_release_notes: true

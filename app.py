@@ -1,0 +1,3056 @@
+# -*- coding: utf-8 -*-
+"""
+CNT Pick v3.1 — Commercial Studio RAW Viewer, 4-Model Local AI Culler & Full-Res JPG Studio
+V3.1 Upgrades:
+  1. Commercial Studio Typography & Precision Tabular Numerals:
+     - Clean dual-font hierarchy: Segoe UI Variable Display/Text for crisp Vietnamese UI + Cascadia/Consolas
+       tabular monospace numerals for all photo indices, zoom %, dimensions, sharpness scores & status counters.
+     - Uniform control heights (32px top command bar, 28px filter bar), custom vector combo chevrons,
+       and refined 4-level surface elevation with translucent tinted status pills.
+  2. Zero-Trap Keyboard & Mouse Focus Architecture:
+     - Every non-text control (QPushButton, QComboBox, QSlider, QSplitter, QSplitterHandle, QFrame, QLabel)
+       uses FocusPolicy.NoFocus so clicking ANY button, dropdown, sidebar item, or panel NEVER steals
+       keyboard navigation (Arrow keys, Space, Enter, 1-5, T, P, Z, M, K, C, Delete) from the photo!
+     - Clicking anywhere outside the search box (txt_search) immediately blurs txt_search and restores focus
+       to the photo grid or Loupe canvas.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Any, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QStackedWidget,
+    QStatusBar,
+    QStyledItemDelegate,
+    QStyle,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+import ai_cull_workspace as acw
+import ai_culling as aic
+import dialogs as dlgs
+import raw_engine as reng
+from ui_icons import ensure_qss_control_icons, make_icon
+
+
+# ---------------------------------------------------------------------------
+# Precision Dual-Typography Helpers (UI Sans + Tabular Monospace Numerals)
+# ---------------------------------------------------------------------------
+
+def ui_font(pt: float = 9.0, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    f = QFont("Segoe UI Variable Text", int(round(pt)), weight)
+    f.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Arial"])
+    f.setPointSizeF(pt)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+    return f
+
+
+def mono_font(pt: float = 8.5, weight: QFont.Weight = QFont.Weight.DemiBold) -> QFont:
+    f = QFont("Cascadia Mono", int(round(pt)), weight)
+    f.setFamilies(["Cascadia Mono", "JetBrains Mono", "Consolas", "Courier New"])
+    f.setPointSizeF(pt)
+    f.setStyleHint(QFont.StyleHint.Monospace)
+    f.setFixedPitch(True)
+    f.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+    return f
+
+
+# ---------------------------------------------------------------------------
+# Color Themes (6 Calibrated Studio Palettes)
+# ---------------------------------------------------------------------------
+
+THEME_PALETTES: Dict[str, Dict[str, str]] = {
+    "obsidian": {
+        "bg": "#08090c", "surf": "#0e1015", "card": "#14171f", "card_hov": "#191d27",
+        "bar": "#0b0d11", "sub": "#0a0c10", "border": "#202532", "border_hi": "#2d3548",
+        "text": "#f3f4f6", "muted": "#8b95a5", "inp": "#0a0c10",
+    },
+    "dark": {
+        "bg": "#111318", "surf": "#161920", "card": "#1d212b", "card_hov": "#232835",
+        "bar": "#13161c", "sub": "#12151b", "border": "#282f3f", "border_hi": "#374156",
+        "text": "#edf2f7", "muted": "#8f99a8", "inp": "#0d1016",
+    },
+    "gold": {
+        "bg": "#100d08", "surf": "#17130c", "card": "#211b11", "card_hov": "#292216",
+        "bar": "#14100a", "sub": "#120f09", "border": "#382e1c", "border_hi": "#4d3f26",
+        "text": "#fef3c7", "muted": "#a89b78", "inp": "#0d0a06",
+    },
+    "midnight": {
+        "bg": "#090f1b", "surf": "#0f1729", "card": "#152036", "card_hov": "#1b2944",
+        "bar": "#0c1322", "sub": "#0b111f", "border": "#233352", "border_hi": "#314772",
+        "text": "#e2e8f0", "muted": "#8ba3c7", "inp": "#080d17",
+    },
+    "neutral": {
+        "bg": "#1c1c1e", "surf": "#232326", "card": "#2b2b2f", "card_hov": "#333338",
+        "bar": "#1f1f22", "sub": "#1d1d20", "border": "#3a3a3f", "border_hi": "#4c4c52",
+        "text": "#f2f2f5", "muted": "#9c9ca3", "inp": "#161618",
+    },
+    "light": {
+        "bg": "#eef2f6", "surf": "#f8fafc", "card": "#ffffff", "card_hov": "#f1f5f9",
+        "bar": "#ffffff", "sub": "#f1f5f9", "border": "#cbd5e1", "border_hi": "#94a3b8",
+        "text": "#0f172a", "muted": "#64748b", "inp": "#ffffff",
+    },
+}
+
+
+def build_stylesheet(theme_key: str, accent: str) -> str:
+    p = THEME_PALETTES.get(theme_key, THEME_PALETTES["obsidian"])
+    is_light = (theme_key == "light")
+    btn_bg = "#e2e8f0" if is_light else p["card"]
+    btn_hov = "#cbd5e1" if is_light else p["card_hov"]
+    acc_hov = QColor(accent).lighter(116).name()
+    acc_dark = QColor(accent).darker(118).name()
+    assets = ensure_qss_control_icons(reng.get_app_data_dir(), is_light=is_light)
+    chk_url = assets["check"]
+    chev_url = assets["chevron"]
+    chk_off_bg = "#ffffff" if is_light else "#0d1118"
+    chk_off_bd = "#94a3b8" if is_light else "#3b475e"
+    return f"""
+    QMainWindow, QDialog, QWidget {{
+        background-color: {p['bg']};
+        color: {p['text']};
+        font-family: "Segoe UI Variable Text", "Segoe UI", Arial, sans-serif;
+        font-size: 12px;
+    }}
+    QFrame#TopToolbar {{
+        background-color: {p['bar']};
+        border-bottom: 1px solid {p['border']};
+    }}
+    QFrame#FilterBar {{
+        background-color: {p['sub']};
+        border-bottom: 1px solid {p['border']};
+    }}
+    QFrame#LeftSidebar {{
+        background-color: {p['surf']};
+        border-right: 1px solid {p['border']};
+    }}
+    QFrame#RightDrawer {{
+        background-color: {p['surf']};
+        border-left: 1px solid {p['border']};
+    }}
+    QFrame#SettingsNav {{
+        background-color: {p['bar']};
+        border-right: 1px solid {p['border']};
+    }}
+    QFrame#PanelCard {{
+        background-color: {p['card']};
+        border: 1px solid {p['border']};
+        border-radius: 10px;
+    }}
+    QFrame#SideGroupCard {{
+        background-color: {'#f1f5f9' if is_light else '#11151e'};
+        border: 1px solid {p['border']};
+        border-radius: 9px;
+    }}
+    QLabel#SectionTitle {{
+        color: {p['muted']};
+        font-family: "Segoe UI Variable Display", "Segoe UI", Arial, sans-serif;
+        font-weight: 800;
+        font-size: 9.8px;
+        letter-spacing: 0.85px;
+        background: transparent;
+    }}
+    QCheckBox {{
+        spacing: 8px;
+        color: {p['text']};
+        font-size: 11.4px;
+        font-weight: 500;
+        padding: 3px 5px;
+        border-radius: 6px;
+        background: transparent;
+    }}
+    QCheckBox:hover {{
+        background-color: {'rgba(15,23,42,0.06)' if is_light else 'rgba(148,163,184,0.10)'};
+    }}
+    QCheckBox::indicator {{
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+        border: 1.5px solid {chk_off_bd};
+        background-color: {chk_off_bg};
+    }}
+    QCheckBox::indicator:hover {{
+        border-color: {accent};
+    }}
+    QCheckBox::indicator:checked {{
+        border: 1.5px solid {accent};
+        background-color: {accent};
+        image: url("{chk_url}");
+    }}
+    QPushButton {{
+        background-color: {btn_bg};
+        color: {p['text']};
+        border: 1px solid {p['border']};
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 20px;
+        font-size: 11.4px;
+        font-weight: 600;
+    }}
+    QPushButton:hover {{
+        background-color: {btn_hov};
+        border-color: {p['border_hi']};
+    }}
+    QPushButton:pressed {{
+        background-color: {p['inp']};
+    }}
+    QPushButton:checked {{
+        background-color: {accent};
+        color: #ffffff;
+        border-color: {acc_hov};
+    }}
+    QPushButton:disabled {{
+        opacity: 0.45;
+        color: {p['muted']};
+    }}
+    QPushButton#AccentBtn {{
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {acc_hov}, stop:1 {accent});
+        color: #ffffff;
+        border: 1px solid {acc_hov};
+        border-radius: 8px;
+        padding: 4px 11px;
+        font-weight: 700;
+    }}
+    QPushButton#AccentBtn:hover {{
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {acc_hov}, stop:1 {acc_dark});
+    }}
+    QPushButton#GoldBtn {{
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #facc15, stop:1 #eab308);
+        color: #090c10;
+        border: 1px solid #fde047;
+        border-radius: 8px;
+        padding: 4px 12px;
+        font-weight: 800;
+    }}
+    QPushButton#GoldBtn:hover {{
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #fde047, stop:1 #facc15);
+    }}
+    QPushButton#AnalyzeBtn {{
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #7c3aed, stop:1 #2563eb);
+        color: #ffffff;
+        border: 1px solid #8b5cf6;
+        border-radius: 8px;
+        padding: 4px 11px;
+        font-weight: 700;
+    }}
+    QPushButton#AnalyzeBtn:hover {{
+        background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #8b5cf6, stop:1 #3b82f6);
+    }}
+    QPushButton#LrBtn {{
+        background-color: rgba(49, 168, 255, 0.14);
+        color: #7dd3fc;
+        border: 1px solid rgba(49, 168, 255, 0.45);
+        border-radius: 8px;
+        padding: 4px 10px;
+        font-weight: 700;
+    }}
+    QPushButton#LrBtn:hover {{
+        background-color: rgba(49, 168, 255, 0.25);
+        border-color: #38bdf8;
+        color: #ffffff;
+    }}
+    QPushButton#DangerBtn {{
+        background-color: #991b1b;
+        color: #ffffff;
+        border: 1px solid #ef4444;
+        border-radius: 8px;
+        font-weight: 700;
+    }}
+    QPushButton[iconOnly="true"] {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 7px;
+        padding: 0px;
+    }}
+    QPushButton[iconOnly="true"]:hover {{
+        background-color: {btn_hov};
+        border-color: {p['border']};
+    }}
+    QPushButton[iconOnly="true"]:checked {{
+        background-color: {accent};
+        border-color: {accent};
+    }}
+    QPushButton[segPill="true"] {{
+        background-color: transparent;
+        border: none;
+        border-radius: 6px;
+        padding: 3px 9px;
+        min-height: 18px;
+        color: {p['muted']};
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    QPushButton[segPill="true"]:hover {{
+        color: {p['text']};
+    }}
+    QPushButton[segPill="true"]:checked {{
+        background-color: {accent};
+        color: #ffffff;
+    }}
+    QPushButton[navTab="true"] {{
+        background-color: transparent;
+        border: none;
+        border-left: 3px solid transparent;
+        border-radius: 8px;
+        text-align: left;
+        padding: 8px 10px;
+        font-weight: 600;
+        color: {p['muted']};
+    }}
+    QPushButton[navTab="true"]:hover {{
+        background-color: {p['card']};
+        color: {p['text']};
+    }}
+    QPushButton[navTab="true"]:checked {{
+        background-color: {p['card']};
+        border-left: 3px solid {accent};
+        color: {p['text']};
+        font-weight: 700;
+    }}
+    QPushButton[sideItem="true"] {{
+        background-color: transparent;
+        border: none;
+        border-radius: 7px;
+        text-align: left;
+        padding: 5px 8px;
+        min-height: 18px;
+        color: {p['text']};
+        font-size: 11.4px;
+        font-weight: 500;
+    }}
+    QPushButton[sideItem="true"]:hover {{
+        background-color: {p['card']};
+    }}
+    QLineEdit, QComboBox, QSpinBox, QTextEdit {{
+        background-color: {p['inp']};
+        color: {p['text']};
+        border: 1px solid {p['border']};
+        border-radius: 7px;
+        padding: 4px 8px;
+        min-height: 19px;
+        font-size: 11.4px;
+        font-weight: 500;
+    }}
+    QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{
+        border-color: {p['border_hi']};
+    }}
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus {{
+        border-color: {accent};
+    }}
+    QComboBox {{
+        padding-right: 24px;
+    }}
+    QComboBox::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 24px;
+        border: none;
+        background: transparent;
+    }}
+    QComboBox::down-arrow {{
+        image: url("{chev_url}");
+        width: 12px;
+        height: 12px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {p['card']};
+        color: {p['text']};
+        border: 1px solid {accent};
+        border-radius: 7px;
+        selection-background-color: {accent};
+        selection-color: #ffffff;
+        outline: none;
+        padding: 4px;
+    }}
+    QSlider::groove:horizontal {{
+        height: 4px;
+        background: {p['border']};
+        border-radius: 2px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {accent};
+        border: 2px solid {p['bg']};
+        width: 13px;
+        height: 13px;
+        margin: -5px 0;
+        border-radius: 7px;
+    }}
+    QSlider::sub-page:horizontal {{
+        background: {accent};
+        border-radius: 2px;
+    }}
+    QListWidget {{
+        background-color: {p['bg']};
+        border: none;
+        outline: none;
+    }}
+    QTableWidget {{
+        background-color: {p['inp']};
+        border: 1px solid {p['border']};
+        border-radius: 6px;
+        gridline-color: {p['border']};
+    }}
+    QHeaderView::section {{
+        background-color: {p['card']};
+        color: {p['muted']};
+        border: none;
+        border-bottom: 1px solid {p['border']};
+        padding: 5px 6px;
+        font-weight: 700;
+        font-size: 11px;
+    }}
+    QMenu {{
+        background-color: {p['card']};
+        border: 1px solid {accent};
+        border-radius: 9px;
+        padding: 5px;
+    }}
+    QMenu::item {{
+        padding: 6px 14px;
+        border-radius: 6px;
+    }}
+    QMenu::item:selected {{
+        background-color: {accent};
+        color: #ffffff;
+    }}
+    QProgressBar {{
+        background-color: {p['inp']};
+        border: 1px solid {p['border']};
+        border-radius: 5px;
+        text-align: center;
+        height: 17px;
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    QProgressBar::chunk {{
+        background-color: {accent};
+        border-radius: 4px;
+    }}
+    QStatusBar {{
+        background-color: {p['bar']};
+        border-top: 1px solid {p['border']};
+        color: {p['muted']};
+        font-size: 11px;
+    }}
+    QSplitter::handle {{
+        background-color: {p['border']};
+    }}
+    QSplitter::handle:hover {{
+        background-color: {accent};
+    }}
+    QScrollBar:vertical {{
+        background: transparent;
+        width: 7px;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {p['border']};
+        min-height: 28px;
+        border-radius: 3px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {p['border_hi']};
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+    }}
+    """
+
+
+class FolderTreeRow(QWidget):
+    """TMV-style folder tree row with crisp anti-aliased L-connector elbows & count pill badge!"""
+    clicked = Signal(str)
+
+    def __init__(self, depth: int, name: str, full_path: str, is_leaf: bool = False, count: int = 0, accent: str = "#3b82f6", parent=None):
+        super().__init__(parent)
+        self.depth = max(0, int(depth))
+        self.name = name
+        self.full_path = full_path
+        self.is_leaf = is_leaf
+        self.count = count
+        self.accent = accent
+        self._hovered = False
+        self.setFixedHeight(28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(full_path)
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.full_path)
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        r = QRectF(self.rect()).adjusted(0.5, 1.0, -0.5, -1.0)
+        acc = QColor(self.accent)
+        if self.is_leaf:
+            bg = QColor(acc.red(), acc.green(), acc.blue(), 48 if not self._hovered else 66)
+            bd = QColor(acc.red(), acc.green(), acc.blue(), 115)
+            p.setBrush(QBrush(bg))
+            p.setPen(QPen(bd, 1.0))
+            p.drawRoundedRect(r, 7.0, 7.0)
+        elif self._hovered:
+            p.setBrush(QBrush(QColor(148, 163, 184, 24)))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(r, 7.0, 7.0)
+
+        step = 13.0
+        base_x = 8.0 + self.depth * step
+        cy = self.height() * 0.5
+
+        # Crisp TMV L-shaped rounded connector elbow from parent column!
+        if self.depth > 0:
+            vx = 8.0 + (self.depth - 1) * step + 5.5
+            elbow = QPainterPath()
+            elbow.moveTo(vx, 0.0)
+            elbow.lineTo(vx, cy - 4.0)
+            elbow.quadTo(vx, cy, vx + 4.0, cy)
+            elbow.lineTo(base_x - 3.0, cy)
+            p.setPen(QPen(QColor("#384358"), 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(elbow)
+
+        # Folder Icon (vivid blue for active folder, warm gold for ancestors)
+        ic_col = self.accent if self.is_leaf else "#d4a72c"
+        ic_pm = make_icon("folder_filled", ic_col, 15).pixmap(15, 15)
+        p.drawPixmap(int(base_x), int((self.height() - 15) * 0.5), ic_pm)
+
+        text_x = base_x + 20.0
+        right_lim = self.width() - 8.0
+
+        # Active folder count pill badge on the right (like TMV [422])
+        if self.is_leaf:
+            cnt_txt = str(self.count)
+            p.setFont(mono_font(7.6, QFont.Weight.Bold))
+            cw = max(28.0, p.fontMetrics().horizontalAdvance(cnt_txt) + 12.0)
+            ch = 17.0
+            cr = QRectF(self.width() - cw - 6.0, (self.height() - ch) * 0.5, cw, ch)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(acc.red(), acc.green(), acc.blue(), 68)))
+            p.drawRoundedRect(cr, ch * 0.5, ch * 0.5)
+            p.setPen(QColor("#cbd5e1"))
+            p.drawText(cr, Qt.AlignmentFlag.AlignCenter, cnt_txt)
+            right_lim = cr.left() - 6.0
+
+        # Elided folder name (never overflows!)
+        p.setFont(ui_font(8.8, QFont.Weight.Bold if self.is_leaf else QFont.Weight.Medium))
+        p.setPen(QColor("#f8fafc" if self.is_leaf else "#cbd5e1"))
+        avail_w = max(24, int(right_lim - text_x))
+        elided = p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, avail_w)
+        p.drawText(QRectF(text_x, 0.0, avail_w, float(self.height())), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+
+
+def cover_source_rect(src_w: float, src_h: float, dst_w: float, dst_h: float, v_bias: float = 0.28) -> QRectF:
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return QRectF(0, 0, src_w, src_h)
+    src_ar = src_w / src_h
+    dst_ar = dst_w / dst_h
+    if src_ar > dst_ar:
+        cw = src_h * dst_ar
+        return QRectF((src_w - cw) * 0.5, 0.0, cw, src_h)
+    ch = src_w / dst_ar
+    return QRectF(0.0, (src_h - ch) * v_bias, src_w, ch)
+
+
+def rgb_to_qpixmap(rgb: np.ndarray) -> QPixmap:
+    if rgb is None or rgb.size == 0:
+        return QPixmap()
+    c = np.ascontiguousarray(rgb)
+    h, w, ch = c.shape
+    return QPixmap.fromImage(QImage(c.data, w, h, ch * w, QImage.Format.Format_RGB888).copy())
+
+
+# ---------------------------------------------------------------------------
+# Background Workers (Thumbnails + EXIF + 3-Tier Sharp RAW with 16-bit Color Match)
+# ---------------------------------------------------------------------------
+
+class ThumbAndExifWorker(QThread):
+    thumb_ready = Signal(str, QImage)
+    exif_progress = Signal(int, int)
+
+    def __init__(self, items: List[reng.PhotoItem], max_edge: int = 360, max_workers: int = 6):
+        super().__init__()
+        self.items = list(items)
+        self.max_edge = max_edge
+        self.max_workers = max(2, min(8, max_workers))
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def _one(self, idx: int) -> Tuple[int, str, Optional[QImage], float, str]:
+        if self._cancel.is_set():
+            return idx, "", None, 0.0, ""
+        it = self.items[idx]
+        rgb = reng.extract_fast_thumbnail_rgb(it, max_edge=self.max_edge)
+        qimg = None
+        if rgb is not None and not self._cancel.is_set():
+            c = np.ascontiguousarray(rgb)
+            h, w, ch = c.shape
+            qimg = QImage(c.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        ts, dt_s, _ = reng.read_exif_basic(it.jpg_path or it.primary_path)
+        return idx, it.primary_path, qimg, ts, dt_s
+
+    def run(self):
+        total = len(self.items)
+        done = 0
+        ex = ThreadPoolExecutor(max_workers=self.max_workers)
+        in_flight = set()
+        it = iter(range(total))
+        exhausted = False
+        window = self.max_workers * 3
+        try:
+            while not self._cancel.is_set():
+                while not exhausted and len(in_flight) < window:
+                    if self._cancel.is_set():
+                        break
+                    try:
+                        idx = next(it)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    in_flight.add(ex.submit(self._one, idx))
+                if self._cancel.is_set() or not in_flight:
+                    break
+                done_futs, in_flight = wait(in_flight, timeout=0.05, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    if self._cancel.is_set():
+                        break
+                    try:
+                        idx, path, qi, ts, dt_s = fut.result()
+                        if ts > 0:
+                            self.items[idx].capture_ts = ts
+                            self.items[idx].capture_str = dt_s
+                        if qi is not None:
+                            self.thumb_ready.emit(path, qi)
+                        done += 1
+                        if done % 10 == 0 or done == total:
+                            self.exif_progress.emit(done, total)
+                    except Exception:
+                        done += 1
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+
+
+class RawDecodeManager(QThread):
+    image_ready = Signal(str, str, str, QImage, str, int, int, float)
+    decode_failed = Signal(str, str, str)
+
+    def __init__(self, max_cache: int = 44):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._stop = False
+        self._queue: List[Tuple[int, str, reng.PhotoItem, str, str, float, float, bool]] = []
+        self._in_prog: set = set()
+        self._cache: OrderedDict[Tuple[str, str, str], Tuple[QImage, str, int, int]] = OrderedDict()
+        self._max_cache = max_cache
+        self._pool = ThreadPoolExecutor(max_workers=3)
+
+    def clear_cache(self):
+        with self._lock:
+            self._cache.clear()
+            self._queue.clear()
+
+    def get_cached(self, path: str, tier: str, color_mode: str) -> Optional[Tuple[QImage, str, int, int]]:
+        with self._lock:
+            v = self._cache.get((path, tier, color_mode))
+            if v is not None:
+                self._cache.move_to_end((path, tier, color_mode))
+            return v
+
+    def request(self, item: reng.PhotoItem, tier: str, color_mode: str = "camera_match", priority: int = 0, sharpen: float = 0.34, contrast: float = 0.08, prefer_jpg: bool = False):
+        key = (item.primary_path, tier, color_mode)
+        with self._cv:
+            if key in self._cache or key in self._in_prog:
+                return
+            self._queue = [q for q in self._queue if (q[1], q[3], q[4]) != key]
+            self._queue.append((priority, item.primary_path, item, tier, color_mode, sharpen, contrast, prefer_jpg))
+            self._queue.sort(key=lambda x: x[0])
+            if len(self._queue) > 16:
+                self._queue = self._queue[:16]
+            self._cv.notify_all()
+
+    def stop_manager(self):
+        with self._cv:
+            self._stop = True
+            self._queue.clear()
+            self._cv.notify_all()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _decode(self, item: reng.PhotoItem, tier: str, color_mode: str, sharpen: float, contrast: float, prefer_jpg: bool):
+        key = (item.primary_path, tier, color_mode)
+        t0 = time.perf_counter()
+        try:
+            rgb, lbl, (w, h) = reng.decode_photo_rgb(
+                item, tier=tier, sharpen_amount=sharpen, contrast_boost=contrast,
+                prefer_paired_jpg=prefer_jpg, color_mode=color_mode,
+            )
+            ms = (time.perf_counter() - t0) * 1000.0
+            c = np.ascontiguousarray(rgb)
+            qi = QImage(c.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+            with self._lock:
+                self._cache[key] = (qi, lbl, w, h)
+                self._cache.move_to_end(key)
+                while len(self._cache) > self._max_cache:
+                    self._cache.popitem(last=False)
+            self.image_ready.emit(item.primary_path, tier, color_mode, qi, lbl, w, h, ms)
+        except Exception:
+            self.decode_failed.emit(item.primary_path, tier, color_mode)
+        finally:
+            with self._cv:
+                self._in_prog.discard(key)
+                self._cv.notify_all()
+
+    def run(self):
+        while True:
+            with self._cv:
+                while not self._stop and (not self._queue or len(self._in_prog) >= 3):
+                    self._cv.wait(timeout=0.15)
+                if self._stop:
+                    break
+                if not self._queue:
+                    continue
+                _, path, item, tier, cm, sh, ct, pj = self._queue.pop(0)
+                key = (path, tier, cm)
+                if key in self._cache or key in self._in_prog:
+                    continue
+                self._in_prog.add(key)
+            self._pool.submit(self._decode, item, tier, cm, sh, ct, pj)
+
+
+# ---------------------------------------------------------------------------
+# Pro Studio Contact Sheet Card Delegate (Calibrated Fonts, Tabular Numbers & Pills)
+# ---------------------------------------------------------------------------
+
+ROLE_ITEM_IDX = Qt.ItemDataRole.UserRole + 1
+
+
+class StudioPhotoCardDelegate(QStyledItemDelegate):
+    def __init__(self, main_win: "MainWindow", parent=None):
+        super().__init__(parent)
+        self.main_win = main_win
+
+    def sizeHint(self, option, index) -> QSize:
+        sz = int(self.main_win.settings.get("thumb_size", 200))
+        return QSize(sz, int(sz * 0.85) + 50)
+
+    def checkbox_rect_in(self, card_rect: QRect) -> QRect:
+        return QRect(card_rect.left() + 9, card_rect.top() + 9, 20, 20)
+
+    def stars_rect_in(self, card_rect: QRect) -> QRect:
+        return QRect(card_rect.left() + 7, card_rect.bottom() - 22, 78, 18)
+
+    def ai_badge_rect_in(self, card_rect: QRect) -> QRect:
+        img_bottom = card_rect.top() + 3 + (card_rect.height() - 50)
+        return QRect(card_rect.left() + 9, img_bottom - 23, 62, 20)
+
+    def paint(self, p: QPainter, option, index):
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        idx = index.data(ROLE_ITEM_IDX)
+        if not isinstance(idx, int) or idx < 0 or idx >= len(self.main_win.items):
+            p.restore()
+            return
+        it = self.main_win.items[idx]
+        accent_hex = self.main_win.settings.get("accent", "#3b82f6")
+        theme = THEME_PALETTES.get(self.main_win.settings.get("theme", "obsidian"), THEME_PALETTES["obsidian"])
+
+        rect = option.rect.adjusted(4, 4, -4, -4)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        card_path = QPainterPath()
+        card_path.addRoundedRect(QRectF(rect), 9.0, 9.0)
+        p.fillPath(card_path, QColor(theme["card_hov"] if hovered and not selected else theme["card"]))
+
+        # Subtle color label bar along bottom edge
+        if it.color_label in reng.COLOR_LABELS:
+            bar_c = QColor(reng.COLOR_LABELS[it.color_label][2])
+            p.save()
+            p.setClipPath(card_path)
+            p.fillRect(QRect(rect.left(), rect.bottom() - 3, rect.width(), 4), bar_c)
+            p.restore()
+
+        img_rect = QRect(rect.left() + 3, rect.top() + 3, rect.width() - 6, rect.height() - 50)
+        img_clip = QPainterPath()
+        img_clip.addRoundedRect(QRectF(img_rect), 6.5, 6.5)
+        p.save()
+        p.setClipPath(img_clip)
+        p.fillRect(img_rect, QColor("#0a0c10"))
+
+        pm = self.main_win.get_thumb(it.primary_path)
+        if pm is not None and not pm.isNull():
+            src = cover_source_rect(pm.width(), pm.height(), img_rect.width(), img_rect.height(), v_bias=0.28)
+            p.drawPixmap(QRectF(img_rect), pm, src)
+        else:
+            p.setPen(QColor("#475569"))
+            p.setFont(mono_font(8.0, QFont.Weight.Normal))
+            p.drawText(img_rect, Qt.AlignmentFlag.AlignCenter, "···")
+
+        # Refined AI status badges at bottom-left of image (always shows ✓ GIỮ or ✕ LOẠI after AI scan!)
+        by = img_rect.bottom() - 21
+        bx = img_rect.left() + 6
+        if it.ai_analyzed:
+            if it.is_ai_reject:
+                bx += self._pill(p, bx, by, "✕ LOẠI", QColor(220, 38, 38, 242), QColor("#ffffff")) + 4
+            else:
+                bx += self._pill(p, bx, by, "✓ GIỮ", QColor(22, 163, 74, 240), QColor("#ffffff")) + 4
+
+        if it.is_best_in_group and not it.is_ai_reject:
+            bx += self._pill(p, bx, by, "★ ĐẸP NHẤT", QColor(16, 185, 129, 235), QColor("#041f15")) + 4
+        elif it.is_blurry and it.is_ai_reject:
+            bx += self._pill(p, bx, by, "MỜ", QColor(185, 28, 28, 232), QColor("#ffffff")) + 4
+        elif it.is_blink and it.is_ai_reject:
+            bx += self._pill(p, bx, by, "NHẮM MẮT", QColor(217, 119, 6, 235), QColor("#ffffff")) + 4
+        elif it.exposure_issue and it.is_ai_reject:
+            bx += self._pill(p, bx, by, "TỐI" if it.exposure_issue == "dark" else "CHÁY", QColor(124, 58, 237, 235), QColor("#ffffff")) + 4
+        elif it.is_dup_discard and it.is_ai_reject:
+            bx += self._pill(p, bx, by, f"TRÙNG #{it.dup_group_id+1}", QColor(37, 99, 235, 225), QColor("#ffffff")) + 4
+        p.restore()
+
+        # Top-Left Tag Checkbox
+        cb_r = self.checkbox_rect_in(rect)
+        if it.tagged:
+            p.setPen(QPen(QColor(accent_hex), 1.5))
+            p.setBrush(QBrush(QColor(accent_hex)))
+            p.drawRoundedRect(QRectF(cb_r), 4.5, 4.5)
+            p.setPen(QPen(QColor("#ffffff"), 2.0))
+            p.setFont(ui_font(9.0, QFont.Weight.Bold))
+            p.drawText(QRectF(cb_r), Qt.AlignmentFlag.AlignCenter, "✓")
+        else:
+            p.setPen(QPen(QColor(226, 232, 240, 180), 1.35))
+            p.setBrush(QBrush(QColor(10, 12, 18, 155)))
+            p.drawRoundedRect(QRectF(cb_r), 4.5, 4.5)
+
+        if it.color_label in reng.COLOR_LABELS:
+            col_c = QColor(reng.COLOR_LABELS[it.color_label][2])
+            p.setPen(QPen(QColor("#ffffff"), 1.3))
+            p.setBrush(QBrush(col_c))
+            p.drawEllipse(QRectF(rect.right() - 21, rect.top() + 10, 11, 11))
+
+        # Footer Row 1: Tabular Filename + Translucent Glass Format Pill
+        fy1 = rect.bottom() - 42
+        badge = it.badge_type
+        p.setFont(mono_font(6.8, QFont.Weight.Bold))
+        bw = p.fontMetrics().horizontalAdvance(badge) + 10
+        br = QRectF(rect.right() - bw - 7, fy1 + 1, bw, 15)
+        if it.is_raw:
+            p.setPen(QPen(QColor(245, 158, 11, 110), 1.0))
+            p.setBrush(QBrush(QColor(245, 158, 11, 36)))
+            p.drawRoundedRect(br, 4.0, 4.0)
+            p.setPen(QColor("#fbbf24"))
+        else:
+            p.setPen(QPen(QColor(56, 189, 248, 110), 1.0))
+            p.setBrush(QBrush(QColor(56, 189, 248, 34)))
+            p.drawRoundedRect(br, 4.0, 4.0)
+            p.setPen(QColor("#38bdf8"))
+        p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
+
+        p.setFont(mono_font(8.0, QFont.Weight.DemiBold))
+        p.setPen(QColor(theme["text"]))
+        avail_w = rect.width() - int(bw) - 20
+        nm = p.fontMetrics().elidedText(it.display_name, Qt.TextElideMode.ElideMiddle, max(40, avail_w))
+        p.drawText(QRectF(rect.left() + 8, fy1, avail_w, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, nm)
+
+        # Footer Row 2: 5 Stars + Tabular Sharpness Score
+        fy2 = rect.bottom() - 22
+        p.setFont(ui_font(9.2, QFont.Weight.Bold))
+        sx = rect.left() + 8
+        for s_i in range(1, 6):
+            p.setPen(QColor("#facc15") if s_i <= it.rating else QColor("#475569"))
+            p.drawText(QRectF(sx, fy2, 13, 16), Qt.AlignmentFlag.AlignCenter, "★" if s_i <= it.rating else "☆")
+            sx += 13
+
+        if it.ai_analyzed:
+            p.setFont(mono_font(7.4, QFont.Weight.DemiBold))
+            p.setPen(QColor(theme["muted"]))
+            p.drawText(QRectF(rect.right() - 62, fy2, 55, 16), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, f"Nét {it.sharpness_score:.0f}")
+
+        if selected:
+            p.setPen(QPen(QColor(accent_hex), 2.3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), 9.0, 9.0)
+        elif hovered:
+            p.setPen(QPen(QColor(theme["border_hi"]), 1.3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
+        elif it.ai_analyzed:
+            b_col = QColor("#dc2626") if it.is_ai_reject else QColor("#16a34a")
+            p.setPen(QPen(b_col, 1.45))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(rect), 9.0, 9.0)
+        else:
+            p.setPen(QPen(QColor(theme["border"]), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(rect), 9.0, 9.0)
+
+        p.restore()
+
+    def _pill(self, p: QPainter, x: float, y: float, txt: str, bg: QColor, fg: QColor) -> float:
+        p.setFont(ui_font(7.0, QFont.Weight.Bold))
+        w = p.fontMetrics().horizontalAdvance(txt) + 11
+        r = QRectF(x, y, w, 17)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(bg))
+        p.drawRoundedRect(r, 4.5, 4.5)
+        p.setPen(fg)
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
+        return w
+
+
+# ---------------------------------------------------------------------------
+# Ultra-Sharp Loupe Canvas (Precision Telemetry HUD + 1:1 Zoom + Focus Peaking)
+# ---------------------------------------------------------------------------
+
+class LoupeCanvas(QWidget):
+    need_full_res = Signal()
+    request_step = Signal(int)
+    sync_transform = Signal(float, float, float)
+
+    def __init__(self, main_win: "MainWindow", sync_peer: bool = False, parent=None):
+        super().__init__(parent)
+        self.main_win = main_win
+        self.sync_peer = sync_peer
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self._qimg = QImage()
+        self._pm = QPixmap()
+        self._peak_pm = QPixmap()
+        self._focus_peaking = False
+        self._badge = ""
+        self._upgrading = False
+        self._zoom = 1.0
+        self._pan = QPointF(0.0, 0.0)
+        self._panning = False
+        self._last_pos = QPointF()
+        self._item: Optional[reng.PhotoItem] = None
+
+    def set_photo(self, item: Optional[reng.PhotoItem], qimg: QImage, badge: str = "", upgrading: bool = False, reset_view: bool = False):
+        self._item = item
+        self._qimg = qimg
+        self._pm = QPixmap.fromImage(qimg) if not qimg.isNull() else QPixmap()
+        self._peak_pm = QPixmap()
+        self._badge = badge
+        self._upgrading = upgrading
+        if reset_view:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def set_focus_peaking(self, on: bool):
+        self._focus_peaking = on
+        self._peak_pm = QPixmap()
+        self.update()
+
+    def apply_synced_view(self, zoom: float, pan_xn: float, pan_yn: float):
+        self._zoom = zoom
+        self._pan = QPointF(pan_xn * max(1, self.width()), pan_yn * max(1, self.height()))
+        if zoom >= 1.35:
+            self.need_full_res.emit()
+        self.update()
+
+    def toggle_1to1(self, anchor: Optional[QPointF] = None):
+        if self._pm.isNull():
+            return
+        if self._zoom > 1.05:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        else:
+            fs = self._fit_scale()
+            self._zoom = max(2.2, min(8.0, 1.0 / max(fs, 0.05)))
+            if anchor is not None:
+                c = QPointF(self.width() * 0.5, self.height() * 0.5)
+                self._pan = (c - anchor) * (self._zoom - 1.0) * 0.7
+            self.need_full_res.emit()
+        self._emit_sync()
+        self.update()
+
+    def _emit_sync(self):
+        if self.sync_peer:
+            self.sync_transform.emit(self._zoom, self._pan.x() / max(1, self.width()), self._pan.y() / max(1, self.height()))
+
+    def _fit_scale(self) -> float:
+        if self._pm.isNull():
+            return 1.0
+        bw = max(1.0, self.width() - 24.0)
+        bh = max(1.0, self.height() - 24.0)
+        return min(bw / float(self._pm.width()), bh / float(self._pm.height()))
+
+    def _disp_pm(self) -> QPixmap:
+        if not self._focus_peaking or self._qimg.isNull():
+            return self._pm
+        if not self._peak_pm.isNull():
+            return self._peak_pm
+        try:
+            q_rgb = self._qimg.convertToFormat(QImage.Format.Format_RGB888)
+            w, h, bpl = q_rgb.width(), q_rgb.height(), q_rgb.bytesPerLine()
+            arr = np.frombuffer(q_rgb.bits(), dtype=np.uint8).reshape((h, bpl))[:, :w * 3].reshape((h, w, 3))
+            self._peak_pm = rgb_to_qpixmap(reng.render_focus_peaking(arr))
+            return self._peak_pm
+        except Exception:
+            return self._pm
+
+    def _draw_pill(self, p: QPainter, x: float, y: float, txt: str, bg: QColor, fg: QColor = QColor("#ffffff"), use_mono: bool = True) -> float:
+        p.setFont(mono_font(8.2, QFont.Weight.Bold) if use_mono else ui_font(8.5, QFont.Weight.Bold))
+        tw = p.fontMetrics().horizontalAdvance(txt) + 16
+        th = p.fontMetrics().height() + 7
+        r = QRectF(x, y, tw, th)
+        p.setPen(QPen(QColor(255, 255, 255, 32), 1.0))
+        p.setBrush(QBrush(bg))
+        p.drawRoundedRect(r, th / 2.0, th / 2.0)
+        p.setPen(fg)
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
+        return tw
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.fillRect(self.rect(), QColor("#06070a"))
+
+        pm = self._disp_pm()
+        if pm.isNull():
+            p.setPen(QColor("#64748b"))
+            p.setFont(ui_font(10.0, QFont.Weight.Medium))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Đang giải mã RAW siêu nét...")
+            return
+
+        sc = self._fit_scale() * self._zoom
+        dw, dh = pm.width() * sc, pm.height() * sc
+        cx = self.width() * 0.5 + self._pan.x()
+        cy = self.height() * 0.5 + self._pan.y()
+        p.drawPixmap(QRectF(cx - dw * 0.5, cy - dh * 0.5, dw, dh), pm, QRectF(pm.rect()))
+
+        bx, by = 14.0, 14.0
+        if self._badge:
+            is_sharp = ("RAW" in self._badge or "Gốc" in self._badge)
+            bx += self._draw_pill(p, bx, by, self._badge, QColor(6, 78, 59, 228) if is_sharp else QColor(24, 32, 46, 228), QColor("#a7f3d0" if is_sharp else "#e2e8f0")) + 6
+        if self._upgrading:
+            bx += self._draw_pill(p, bx, by, "Đang nâng nét RAW...", QColor(120, 53, 15, 228), QColor("#fde68a")) + 6
+        if self._focus_peaking:
+            self._draw_pill(p, bx, by, "FOCUS PEAKING (K)", QColor(20, 83, 45, 232), QColor("#86efac"))
+
+        bot_y = self.height() - 36.0
+        lx = 14.0
+        lx += self._draw_pill(p, lx, bot_y, f"Zoom {int(round(sc * 100)):3d}%", QColor(13, 16, 23, 228), QColor("#cbd5e1")) + 6
+        if self._item is not None:
+            if self._item.tagged:
+                lx += self._draw_pill(p, lx, bot_y, "✓ ĐÃ TAG (T)", QColor(37, 99, 235, 235), use_mono=False) + 6
+            if self._item.rating > 0:
+                lx += self._draw_pill(p, lx, bot_y, "★" * self._item.rating, QColor(28, 24, 12, 235), QColor("#facc15"), use_mono=False) + 6
+            if self._item.color_label in reng.COLOR_LABELS:
+                cname, _, chex = reng.COLOR_LABELS[self._item.color_label]
+                lx += self._draw_pill(p, lx, bot_y, cname, QColor(chex), use_mono=False) + 6
+            if self._item.ai_analyzed:
+                if self._item.is_blink:
+                    self._draw_pill(p, lx, bot_y, "NHẮM MẮT", QColor(194, 65, 12, 235), use_mono=False)
+                elif self._item.is_blurry:
+                    self._draw_pill(p, lx, bot_y, f"MỜ (Nét {self._item.sharpness_score:.0f})", QColor(185, 28, 28, 235))
+                else:
+                    self._draw_pill(p, lx, bot_y, f"NÉT {self._item.sharpness_score:.0f}", QColor(15, 118, 110, 228))
+
+    def mousePressEvent(self, event):
+        self.setFocus()
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.toggle_1to1(event.position())
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._zoom > 1.03:
+                self._panning = True
+                self._last_pos = event.position()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            else:
+                self.toggle_1to1(event.position())
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._panning:
+            self._pan += event.position() - self._last_pos
+            self._last_pos = event.position()
+            self._emit_sync()
+            self.update()
+        elif self._zoom > 1.03:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._panning = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event):
+        if self._pm.isNull():
+            return
+        if self.main_win.settings.get("wheel_mode", "zoom") == "navigate" and not self.sync_peer:
+            self.request_step.emit(-1 if event.angleDelta().y() > 0 else 1)
+            return
+        factor = 1.22 if event.angleDelta().y() > 0 else (1.0 / 1.22)
+        nz = float(np.clip(self._zoom * factor, 1.0, 10.0))
+        if nz <= 1.04:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        else:
+            c = QPointF(self.width() * 0.5, self.height() * 0.5)
+            rel = event.position() - c - self._pan
+            self._pan = self._pan - rel * (nz / self._zoom - 1.0)
+            self._zoom = nz
+            if nz >= 1.35:
+                self.need_full_res.emit()
+        self._emit_sync()
+        self.update()
+
+
+# ---------------------------------------------------------------------------
+# Main Window — CNT Pick v3.1 Commercial Studio Edition
+# ---------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg_mgr = reng.ConfigManager()
+        self.settings = self.cfg_mgr.load()
+
+        self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — Duyệt RAW Siêu Nét & Lọc Ảnh AI")
+        self.setWindowIcon(make_icon("logo", "#ffffff", 32))
+        self.setMinimumSize(960, 620)
+        self.setAcceptDrops(True)
+
+        self.current_folder: str = ""
+        self.items: List[reng.PhotoItem] = []
+        self.visible_indices: List[int] = []
+        self.current_index: int = -1
+        self.ai_metrics_cache: Dict[int, Dict[str, Any]] = {}
+        self._tag_filter = "all"
+
+        self._thumb_cache: Dict[str, QPixmap] = {}
+        self._thumb_worker: Optional[ThumbAndExifWorker] = None
+        self._update_info: Optional[Dict[str, Any]] = None
+        self._update_check_worker: Optional[dlgs.UpdateCheckThread] = None
+        self._compare_indices: List[int] = []
+        self._compare_canvases: List[LoupeCanvas] = []
+
+        self.raw_decoder = RawDecodeManager(max_cache=44)
+        self.raw_decoder.image_ready.connect(self._on_raw_decoded)
+        self.raw_decoder.decode_failed.connect(self._on_raw_decode_failed)
+        self.raw_decoder.start()
+
+        self._build_ui()
+        self._lock_chrome_no_focus()
+        self._bind_shortcuts()
+        self.apply_theme(self.settings.get("theme", "obsidian"), self.settings.get("accent", "#3b82f6"))
+        self.refresh_ai_models_pill()
+        self._refresh_sidebar_recent_and_drives()
+        self._fit_window()
+
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
+        if bool(self.settings.get("auto_check_update", True)):
+            QTimer.singleShot(2800, self._check_update_silently)
+
+        if not reng.HAS_RAWPY:
+            QTimer.singleShot(
+                450,
+                lambda: QMessageBox.warning(
+                    self,
+                    "Thiếu thư viện giải mã RAW (rawpy)",
+                    "Chưa cài 'rawpy' trong môi trường Python.\n"
+                    "Chạy lệnh sau để mở khóa duyệt RAW siêu nét & xuất JPG Full-Res:\n\n"
+                    ".venv\\Scripts\\pip.exe install rawpy",
+                ),
+            )
+
+    def _fit_window(self):
+        scr = QApplication.primaryScreen()
+        if scr:
+            g = scr.availableGeometry()
+            w = min(g.width() - 20, max(1220, int(g.width() * 0.95)))
+            h = min(g.height() - 20, max(720, int(g.height() * 0.92)))
+            self.resize(w, h)
+            self.move(g.x() + (g.width() - w) // 2, g.y() + (g.height() - h) // 2)
+
+    # ------------------------------------------------------------------
+    # Bulletproof Focus Architecture (Zero Stuck Button/Dropdown Focus!)
+    # ------------------------------------------------------------------
+
+    def _lock_chrome_no_focus(self):
+        """
+        Sets FocusPolicy.NoFocus on EVERY non-text control (buttons, dropdowns, sliders, splitters,
+        splitter handles, frames, labels, status bar). Clicking any of them NEVER steals keyboard focus!
+        """
+        for cls in (QPushButton, QComboBox, QSlider, QFrame, QLabel, QStatusBar, QSplitter):
+            for w in self.findChildren(cls):
+                w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        for sp in self.findChildren(QSplitter):
+            for idx in range(sp.count()):
+                h = sp.handle(idx)
+                if h is not None:
+                    h.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        for cmb in self.findChildren(QComboBox):
+            cmb.activated.connect(lambda _=0: QTimer.singleShot(0, self._restore_workspace_focus))
+
+    def _restore_workspace_focus(self):
+        """Returns keyboard focus immediately to the active photo workspace (Grid / Loupe / Compare / AI Studio)."""
+        if not self.isVisible():
+            return
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QSpinBox)):
+            fw.clearFocus()
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.restore_focus()
+            return
+        cur_p = self.center_stack.currentIndex()
+        if cur_p == 0:
+            self.grid_list.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif cur_p == 1:
+            self.loupe_canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif cur_p == 2 and self._compare_canvases:
+            self._compare_canvases[0].setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _run_modal_dialog(self, dlg):
+        try:
+            return dlg.exec()
+        finally:
+            QTimer.singleShot(0, self._restore_workspace_focus)
+
+    def apply_theme(self, theme_key: str, accent: str):
+        self.settings["theme"] = theme_key
+        self.settings["accent"] = accent
+        self.setStyleSheet(build_stylesheet(theme_key, accent))
+        if hasattr(self, "grid_list"):
+            self.grid_list.viewport().update()
+
+    def apply_updated_settings(self, new_cfg: Dict[str, Any]):
+        old_q = (
+            self.settings.get("raw_quality_mode"),
+            self.settings.get("raw_color_mode"),
+            self.settings.get("raw_sharpen_pct"),
+            self.settings.get("raw_contrast_polish"),
+            self.settings.get("prefer_paired_jpg"),
+        )
+        self.settings.update(new_cfg)
+        self.cfg_mgr.save(self.settings)
+        self.apply_theme(self.settings.get("theme", "obsidian"), self.settings.get("accent", "#3b82f6"))
+        self.btn_studio.setText(f"  {self.settings.get('studio_name', 'CHU TOÀN')}  ")
+        if hasattr(self, "cmb_loupe_color"):
+            ic_l = self.cmb_loupe_color.findData(self.settings.get("raw_color_mode", "camera_match"))
+            if ic_l >= 0:
+                self.cmb_loupe_color.blockSignals(True)
+                self.cmb_loupe_color.setCurrentIndex(ic_l)
+                self.cmb_loupe_color.blockSignals(False)
+        new_q = (
+            self.settings.get("raw_quality_mode"),
+            self.settings.get("raw_color_mode"),
+            self.settings.get("raw_sharpen_pct"),
+            self.settings.get("raw_contrast_polish"),
+            self.settings.get("prefer_paired_jpg"),
+        )
+        if old_q != new_q:
+            self.raw_decoder.clear_cache()
+            if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+                self._load_loupe_for_index(self.current_index, reset_view=False)
+        self.refresh_ai_models_pill()
+        self._update_status_bar()
+
+    def refresh_ai_models_pill(self):
+        rdy, tot = aic.count_ready_models()
+        ort_ok = aic.is_onnxruntime_available()
+        if rdy == tot and ort_ok:
+            self.btn_ai_models.setText(f" AI Pro {rdy}/{tot}")
+            self.btn_ai_models.setIcon(make_icon("ai_chip", "#4ade80", 14))
+            self.btn_ai_models.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); "
+                "border-radius: 14px; color: #6ee7b7; padding: 4px 11px; font-size: 11px; font-weight: 800;"
+            )
+            self.btn_ai_models.setToolTip("Đã đủ 4/4 Model AI Local Offline (YuNet + FaceMesh 478 + EyeCNN + MobileNetV3)")
+        else:
+            self.btn_ai_models.setText(f" Tải AI {rdy}/{tot}")
+            self.btn_ai_models.setIcon(make_icon("download", "#fde047", 14))
+            self.btn_ai_models.setStyleSheet(
+                "background-color: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); "
+                "border-radius: 14px; color: #fde047; padding: 4px 11px; font-size: 11px; font-weight: 800;"
+            )
+            self.btn_ai_models.setToolTip("Bấm để tải 4 Model AI Local Offline (~8.9 MB)")
+
+    def clear_all_caches(self):
+        self._thumb_cache.clear()
+        self.raw_decoder.clear_cache()
+        self.grid_list.viewport().update()
+
+    # ------------------------------------------------------------------
+    # Commercial Pro UI Layout
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # ============== ROW 1: MAIN STUDIO COMMAND HEADER (48px) ==============
+        tb = QFrame()
+        tb.setObjectName("TopToolbar")
+        tb.setFixedHeight(48)
+        tl = QHBoxLayout(tb)
+        tl.setContentsMargins(12, 7, 12, 7)
+        tl.setSpacing(7)
+
+        logo_lbl = QLabel()
+        logo_lbl.setPixmap(make_icon("logo", "#ffffff", 24).pixmap(24, 24))
+        brand_lbl = QLabel("CNT PICK")
+        brand_lbl.setStyleSheet(
+            'font-family: "Segoe UI Variable Display", "Segoe UI", Arial, sans-serif; '
+            'font-weight: 900; font-size: 13.5px; letter-spacing: 0.9px; background: transparent;'
+        )
+        ver_lbl = QLabel(f"v{reng.APP_VERSION_STR}")
+        ver_lbl.setFont(mono_font(7.6, QFont.Weight.Bold))
+        ver_lbl.setStyleSheet(
+            "background-color: rgba(250, 204, 21, 0.14); border: 1px solid rgba(250, 204, 21, 0.40); "
+            "color: #fde047; border-radius: 5px; padding: 1px 6px;"
+        )
+        tl.addWidget(logo_lbl)
+        tl.addWidget(brand_lbl)
+        tl.addWidget(ver_lbl)
+        tl.addSpacing(10)
+
+        b_open = QPushButton(" Mở thư mục")
+        b_open.setIcon(make_icon("folder", "#7dd3fc", 15))
+        b_open.setFixedHeight(32)
+        b_open.clicked.connect(self.open_folder)
+        tl.addWidget(b_open)
+
+        b_imp = QPushButton(" Nhập ảnh")
+        b_imp.setIcon(make_icon("import", "#ffffff", 15))
+        b_imp.setObjectName("AccentBtn")
+        b_imp.setFixedHeight(32)
+        b_imp.setToolTip("Nhập ảnh từ thẻ nhớ / ổ đĩa (Ctrl+G)")
+        b_imp.clicked.connect(self.open_import_dialog)
+        tl.addWidget(b_imp)
+
+        self.btn_ai_studio = QPushButton(" Lọc AI Studio")
+        self.btn_ai_studio.setIcon(make_icon("sparkle", "#ffffff", 15))
+        self.btn_ai_studio.setObjectName("AnalyzeBtn")
+        self.btn_ai_studio.setCheckable(True)
+        self.btn_ai_studio.setFixedHeight(32)
+        self.btn_ai_studio.setToolTip("Mở không gian Lọc Ảnh AI Studio: Gom nhóm trùng, 7 điểm chất lượng, Approve -> Rejected & Học AI (Ctrl+J)")
+        self.btn_ai_studio.clicked.connect(self.toggle_ai_studio_workspace)
+        tl.addWidget(self.btn_ai_studio)
+
+        b_sort_mc = QPushButton(" Sắp xếp")
+        b_sort_mc.setIcon(make_icon("multicam", "#fbbf24", 15))
+        b_sort_mc.setFixedHeight(32)
+        b_sort_mc.setToolTip("Sắp xếp & đổi tên bộ ảnh nhiều máy (Ctrl+Shift+O)")
+        b_sort_mc.clicked.connect(self.open_multicam_dialog)
+        tl.addWidget(b_sort_mc)
+
+        b_num = QPushButton(" Lọc số")
+        b_num.setIcon(make_icon("hash_num", "#38bdf8", 15))
+        b_num.setFixedHeight(32)
+        b_num.setToolTip("Lọc ảnh theo danh sách số khách chọn Zalo/Messenger (Ctrl+Shift+L)")
+        b_num.clicked.connect(self.open_client_number_dialog)
+        tl.addWidget(b_num)
+
+        b_exp = QPushButton(" Xuất JPG Nét")
+        b_exp.setIcon(make_icon("export", "#090c10", 15))
+        b_exp.setObjectName("GoldBtn")
+        b_exp.setFixedHeight(32)
+        b_exp.setToolTip("Xuất JPG Siêu Nét Full-Res từ RAW thật + Chuẩn màu máy (Ctrl+Shift+S)")
+        b_exp.clicked.connect(self.open_export_jpg_dialog)
+        tl.addWidget(b_exp)
+
+        tl.addStretch()
+
+        self.btn_ai_models = QPushButton(" Tải AI 0/4")
+        self.btn_ai_models.setFixedHeight(30)
+        self.btn_ai_models.clicked.connect(self.open_ai_models_dialog)
+        tl.addWidget(self.btn_ai_models)
+
+        self.btn_update_pill = QPushButton(" Cập nhật")
+        self.btn_update_pill.setIcon(make_icon("update", "#cbd5e1", 14))
+        self.btn_update_pill.setFixedHeight(30)
+        self.btn_update_pill.setStyleSheet("border-radius: 14px; font-weight: 700; font-size: 11px; padding: 3px 11px;")
+        self.btn_update_pill.setToolTip("Kiểm tra & cập nhật phiên bản CNT Pick mới trong 1 chạm")
+        self.btn_update_pill.clicked.connect(self.open_update_dialog)
+        tl.addWidget(self.btn_update_pill)
+
+        self.btn_studio = QPushButton(f"  {self.settings.get('studio_name', 'CHU TOÀN')}  ")
+        self.btn_studio.setFixedHeight(30)
+        self.btn_studio.setStyleSheet("border-radius: 14px; font-weight: 800; font-size: 11px; padding: 3px 11px;")
+        self.btn_studio.setToolTip("Bấm để mở Cài đặt Studio")
+        self.btn_studio.clicked.connect(self.open_settings_dialog)
+        tl.addWidget(self.btn_studio)
+
+        b_ref = QPushButton()
+        b_ref.setProperty("iconOnly", True)
+        b_ref.setFixedSize(31, 31)
+        b_ref.setIcon(make_icon("refresh", "#cbd5e1", 16))
+        b_ref.setToolTip("Tải lại thư mục hiện tại")
+        b_ref.clicked.connect(self.reload_current_folder)
+        tl.addWidget(b_ref)
+
+        b_set = QPushButton()
+        b_set.setProperty("iconOnly", True)
+        b_set.setFixedSize(31, 31)
+        b_set.setIcon(make_icon("settings", "#cbd5e1", 16))
+        b_set.setToolTip("Cài đặt giao diện, chất lượng RAW, AI & ứng dụng chỉnh sửa")
+        b_set.clicked.connect(self.open_settings_dialog)
+        tl.addWidget(b_set)
+
+        b_hlp = QPushButton()
+        b_hlp.setProperty("iconOnly", True)
+        b_hlp.setFixedSize(31, 31)
+        b_hlp.setIcon(make_icon("help", "#cbd5e1", 16))
+        b_hlp.setToolTip("Danh sách phím tắt nhanh (?)")
+        b_hlp.clicked.connect(lambda: self._run_modal_dialog(dlgs.ShortcutsDialog(self)))
+        tl.addWidget(b_hlp)
+
+        outer.addWidget(tb)
+
+        # ============== ROW 2: CALIBRATED FILTER & VIEW SUB-BAR (40px) ==============
+        fb = QFrame()
+        fb.setObjectName("FilterBar")
+        fb.setFixedHeight(40)
+        fl = QHBoxLayout(fb)
+        fl.setContentsMargins(12, 5, 12, 5)
+        fl.setSpacing(7)
+
+        seg_box = QFrame()
+        seg_box.setFixedHeight(28)
+        seg_box.setStyleSheet("background-color: rgba(128,128,128,0.12); border-radius: 6px;")
+        sl = QHBoxLayout(seg_box)
+        sl.setContentsMargins(2, 2, 2, 2)
+        sl.setSpacing(2)
+        self.tag_grp = QButtonGroup(self)
+        for txt, key in (("Tất cả", "all"), ("Đã tag", "tagged"), ("Chưa tag", "untagged")):
+            bp = QPushButton(txt)
+            bp.setProperty("segPill", True)
+            bp.setCheckable(True)
+            bp.setFixedHeight(24)
+            if key == "all":
+                bp.setChecked(True)
+            self.tag_grp.addButton(bp)
+            bp.clicked.connect(lambda checked=False, k=key: self._set_tag_filter(k))
+            sl.addWidget(bp)
+        fl.addWidget(seg_box)
+
+        self.cmb_ai = QComboBox()
+        self.cmb_ai.setFixedHeight(28)
+        self.cmb_ai.setMinimumWidth(110)
+        self.cmb_ai.addItem("AI: Tất cả", "all")
+        self.cmb_ai.addItem("✓ Ảnh Giữ", "ai_pass")
+        self.cmb_ai.addItem("✕ Ảnh Loại", "ai_reject")
+        self.cmb_ai.addItem("★ Đẹp nhất", "ai_best")
+        self.cmb_ai.addItem("Ảnh trùng", "ai_dup")
+        self.cmb_ai.addItem("Ảnh mờ", "ai_blur")
+        self.cmb_ai.addItem("Sai sáng", "ai_exp")
+        self.cmb_ai.addItem("Nhắm mắt", "ai_blink")
+        self.cmb_ai.currentIndexChanged.connect(lambda _: self._apply_filters())
+        fl.addWidget(self.cmb_ai)
+
+        self.cmb_star = QComboBox()
+        self.cmb_star.setFixedHeight(28)
+        self.cmb_star.setMinimumWidth(94)
+        self.cmb_star.addItem("★ Tất cả", "all")
+        self.cmb_star.addItem("≥ 1★", "1")
+        self.cmb_star.addItem("≥ 2★", "2")
+        self.cmb_star.addItem("≥ 3★", "3")
+        self.cmb_star.addItem("≥ 4★", "4")
+        self.cmb_star.addItem("5★", "5")
+        self.cmb_star.addItem("Chưa sao", "0")
+        self.cmb_star.currentIndexChanged.connect(lambda _: self._apply_filters())
+        fl.addWidget(self.cmb_star)
+
+        self.cmb_color = QComboBox()
+        self.cmb_color.setFixedHeight(28)
+        self.cmb_color.setMinimumWidth(100)
+        self.cmb_color.addItem("Nhãn màu", "all")
+        for ck, (cn, _, _) in reng.COLOR_LABELS.items():
+            self.cmb_color.addItem(f"● {cn}", ck)
+        self.cmb_color.addItem("Không nhãn", "none")
+        self.cmb_color.currentIndexChanged.connect(lambda _: self._apply_filters())
+        fl.addWidget(self.cmb_color)
+
+        self.cmb_ftype = QComboBox()
+        self.cmb_ftype.setFixedHeight(28)
+        self.cmb_ftype.setMinimumWidth(116)
+        self.cmb_ftype.addItem("RAW+JPG gộp", "paired")
+        self.cmb_ftype.addItem("Tất cả file", "all")
+        self.cmb_ftype.addItem("Chỉ RAW", "raw_only")
+        self.cmb_ftype.addItem("Chỉ JPG", "jpg_only")
+        idx_ft = self.cmb_ftype.findData(self.settings.get("file_view_mode", "paired"))
+        if idx_ft >= 0:
+            self.cmb_ftype.setCurrentIndex(idx_ft)
+        self.cmb_ftype.currentIndexChanged.connect(self._on_file_view_mode_changed)
+        fl.addWidget(self.cmb_ftype)
+
+        self.txt_search = QLineEdit()
+        self.txt_search.setFixedHeight(28)
+        self.txt_search.setPlaceholderText("Tìm tên ảnh...")
+        self.txt_search.setMinimumWidth(115)
+        self.txt_search.setMaximumWidth(185)
+        self.txt_search.textChanged.connect(lambda _: self._apply_filters())
+        self.txt_search.returnPressed.connect(self._restore_workspace_focus)
+        fl.addWidget(self.txt_search)
+
+        fl.addStretch()
+
+        self.cmb_sort = QComboBox()
+        self.cmb_sort.setFixedHeight(28)
+        self.cmb_sort.setMinimumWidth(112)
+        self.cmb_sort.addItem("Ngày chụp ↑", "date_asc")
+        self.cmb_sort.addItem("Ngày chụp ↓", "date_desc")
+        self.cmb_sort.addItem("Tên file ↑", "name_asc")
+        self.cmb_sort.addItem("Tên file ↓", "name_desc")
+        self.cmb_sort.addItem("Độ nét ↓", "sharp_desc")
+        self.cmb_sort.currentIndexChanged.connect(lambda _: self._apply_filters())
+        fl.addWidget(self.cmb_sort)
+
+        self.sld_size = QSlider(Qt.Orientation.Horizontal)
+        self.sld_size.setRange(150, 320)
+        self.sld_size.setValue(int(self.settings.get("thumb_size", 200)))
+        self.sld_size.setFixedWidth(78)
+        self.sld_size.setToolTip("Chỉnh kích thước ô ảnh trong lưới")
+        self.sld_size.valueChanged.connect(self._on_thumb_size_changed)
+        fl.addWidget(self.sld_size)
+
+        b_cmp = QPushButton(" So sánh")
+        b_cmp.setFixedHeight(28)
+        b_cmp.setIcon(make_icon("compare", "#cbd5e1", 14))
+        b_cmp.setToolTip("So sánh đồng bộ 2–4 ảnh đang chọn (Phím C)")
+        b_cmp.clicked.connect(self.toggle_compare_view)
+        fl.addWidget(b_cmp)
+
+        self.btn_info = QPushButton(" EXIF")
+        self.btn_info.setFixedHeight(28)
+        self.btn_info.setIcon(make_icon("info", "#cbd5e1", 14))
+        self.btn_info.setCheckable(True)
+        self.btn_info.setToolTip("Bật / tắt ngăn thông tin EXIF bên phải (Phím I)")
+        self.btn_info.toggled.connect(lambda ch: self.right_drawer.setVisible(ch))
+        fl.addWidget(self.btn_info)
+
+        # ============== MAIN WORKSPACE STACK (0 = Grid/Loupe | 1 = AI Photo Studio) ==============
+        self.main_workspace_stack = QStackedWidget()
+        grid_ws_page = QWidget()
+        grid_ws_lay = QVBoxLayout(grid_ws_page)
+        grid_ws_lay.setContentsMargins(0, 0, 0, 0)
+        grid_ws_lay.setSpacing(0)
+        grid_ws_lay.addWidget(fb)
+
+        # ============== MAIN SPLITTER ==============
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(2)
+
+        # ---- Left Sidebar ----
+        self.left_sidebar = QFrame()
+        self.left_sidebar.setObjectName("LeftSidebar")
+        self.left_sidebar.setMinimumWidth(205)
+        self.left_sidebar.setMaximumWidth(265)
+        sl_lay = QVBoxLayout(self.left_sidebar)
+        sl_lay.setContentsMargins(10, 12, 10, 10)
+        sl_lay.setSpacing(8)
+
+        h1 = QHBoxLayout()
+        h1.setSpacing(6)
+        ic1 = QLabel(); ic1.setPixmap(make_icon("folder_filled", "#3b82f6", 14).pixmap(14, 14))
+        l_open = QLabel("THƯ MỤC ĐANG MỞ"); l_open.setObjectName("SectionTitle")
+        self.btn_up_dir = QPushButton()
+        self.btn_up_dir.setProperty("iconOnly", True)
+        self.btn_up_dir.setFixedSize(24, 24)
+        self.btn_up_dir.setIcon(make_icon("up_dir", "#94a3b8", 14))
+        self.btn_up_dir.setStyleSheet(
+            "QPushButton { background-color: rgba(148,163,184,0.08); border: 1px solid #283044; border-radius: 6px; }"
+            "QPushButton:hover { background-color: rgba(59,130,246,0.20); border-color: #3b82f6; }"
+        )
+        self.btn_up_dir.setToolTip("Lên thư mục cha")
+        self.btn_up_dir.clicked.connect(self._go_parent_folder)
+        h1.addWidget(ic1); h1.addWidget(l_open); h1.addStretch(); h1.addWidget(self.btn_up_dir)
+        sl_lay.addLayout(h1)
+
+        self.tree_box = QVBoxLayout()
+        self.tree_box.setSpacing(2)
+        sl_lay.addLayout(self.tree_box)
+
+        self.lbl_full_path = QLabel("Chưa mở thư mục nào")
+        self.lbl_full_path.setWordWrap(True)
+        self.lbl_full_path.setFont(mono_font(7.6, QFont.Weight.Normal))
+        self.lbl_full_path.setStyleSheet("color: #64748b; padding: 2px 4px; background: transparent;")
+        sl_lay.addWidget(self.lbl_full_path)
+
+        h2 = QHBoxLayout()
+        h2.setSpacing(6)
+        ic2 = QLabel(); ic2.setPixmap(make_icon("clock", "#94a3b8", 13).pixmap(13, 13))
+        l_rec = QLabel("GẦN ĐÂY"); l_rec.setObjectName("SectionTitle")
+        h2.addWidget(ic2); h2.addWidget(l_rec); h2.addStretch()
+        sl_lay.addSpacing(6)
+        sl_lay.addLayout(h2)
+
+        self.recent_box = QVBoxLayout()
+        self.recent_box.setSpacing(2)
+        sl_lay.addLayout(self.recent_box)
+
+        h3 = QHBoxLayout()
+        h3.setSpacing(6)
+        ic3 = QLabel(); ic3.setPixmap(make_icon("drive", "#94a3b8", 13).pixmap(13, 13))
+        l_drv = QLabel("Ổ ĐĨA / THẺ NHỚ"); l_drv.setObjectName("SectionTitle")
+        b_drv_r = QPushButton()
+        b_drv_r.setProperty("iconOnly", True)
+        b_drv_r.setFixedSize(22, 22)
+        b_drv_r.setIcon(make_icon("refresh", "#94a3b8", 13))
+        b_drv_r.clicked.connect(self._refresh_sidebar_recent_and_drives)
+        h3.addWidget(ic3); h3.addWidget(l_drv); h3.addStretch(); h3.addWidget(b_drv_r)
+        sl_lay.addSpacing(6)
+        sl_lay.addLayout(h3)
+
+        self.drives_box = QVBoxLayout()
+        self.drives_box.setSpacing(2)
+        sl_lay.addLayout(self.drives_box)
+
+        sl_lay.addStretch()
+
+        pro_card = QFrame()
+        pro_card.setObjectName("PanelCard")
+        pl = QVBoxLayout(pro_card)
+        pl.setContentsMargins(11, 10, 11, 10)
+        pl.setSpacing(5)
+        lp1 = QLabel("RAW SIÊU NÉT · MÀU MÁY")
+        lp1.setStyleSheet("color: #facc15; font-weight: 800; font-size: 10.5px; letter-spacing: 0.4px; border: none; background: transparent;")
+        lp2 = QLabel("Giải mã RAW thật 16-bit khớp màu máy ảnh + bộ 4 AI Local lọc ảnh.")
+        lp2.setWordWrap(True)
+        lp2.setStyleSheet("color: #94a3b8; font-size: 10.5px; border: none; background: transparent;")
+        b_exp_quick = QPushButton(" Xuất JPG Siêu Nét...")
+        b_exp_quick.setIcon(make_icon("export", "#ffffff", 13))
+        b_exp_quick.setObjectName("AccentBtn")
+        b_exp_quick.clicked.connect(self.open_export_jpg_dialog)
+        pl.addWidget(lp1)
+        pl.addWidget(lp2)
+        pl.addWidget(b_exp_quick)
+        sl_lay.addWidget(pro_card)
+
+        # ---- Center Stack: 0 = Grid | 1 = Loupe | 2 = Compare ----
+        self.center_stack = QStackedWidget()
+
+        self.grid_list = QListWidget()
+        self.grid_list.setViewMode(QListWidget.ViewMode.IconMode)
+        self.grid_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.grid_list.setMovement(QListWidget.Movement.Static)
+        self.grid_list.setSpacing(6)
+        self.grid_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.card_delegate = StudioPhotoCardDelegate(self, self.grid_list)
+        self.grid_list.setItemDelegate(self.card_delegate)
+        self.grid_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.grid_list.customContextMenuRequested.connect(self._show_context_menu)
+        self.grid_list.currentRowChanged.connect(self._on_grid_row_changed)
+        self.grid_list.itemSelectionChanged.connect(self._update_status_bar)
+        self.grid_list.itemDoubleClicked.connect(lambda _: self.open_loupe_view())
+        self.grid_list.viewport().installEventFilter(self)
+
+        # Page 1: Full-Screen Ultra-Sharp Loupe View
+        loupe_page = QWidget()
+        lpl = QVBoxLayout(loupe_page)
+        lpl.setContentsMargins(0, 0, 0, 0)
+        lpl.setSpacing(0)
+
+        loupe_bar = QFrame()
+        loupe_bar.setObjectName("TopToolbar")
+        loupe_bar.setFixedHeight(42)
+        lbl_lay = QHBoxLayout(loupe_bar)
+        lbl_lay.setContentsMargins(12, 5, 12, 5)
+        lbl_lay.setSpacing(7)
+
+        b_back = QPushButton(" Về lưới (Esc)")
+        b_back.setFixedHeight(30)
+        b_back.setIcon(make_icon("back", "#cbd5e1", 14))
+        b_back.clicked.connect(self.close_loupe_or_compare)
+
+        self.lbl_loupe_title = QLabel("")
+        self.lbl_loupe_title.setFont(mono_font(9.0, QFont.Weight.Bold))
+        self.lbl_loupe_title.setStyleSheet("background: transparent;")
+
+        self.cmb_loupe_color = QComboBox()
+        self.cmb_loupe_color.setFixedHeight(30)
+        self.cmb_loupe_color.setFixedWidth(196)
+        self.cmb_loupe_color.addItem("Màu Preview + Nét RAW (M)", "camera_match")
+        self.cmb_loupe_color.addItem("Preview máy gốc (M)", "embedded")
+        self.cmb_loupe_color.addItem("RAW Phẳng cảm biến", "raw_flat")
+        ic_l = self.cmb_loupe_color.findData(self.settings.get("raw_color_mode", "camera_match"))
+        if ic_l >= 0:
+            self.cmb_loupe_color.setCurrentIndex(ic_l)
+        self.cmb_loupe_color.currentIndexChanged.connect(self._on_loupe_color_mode_changed)
+
+        self.btn_loupe_hq = QPushButton(" HQ RAW (H)")
+        self.btn_loupe_hq.setFixedHeight(30)
+        self.btn_loupe_hq.setIcon(make_icon("hq_raw", "#facc15", 15))
+        self.btn_loupe_hq.setCheckable(True)
+        self.btn_loupe_hq.setToolTip("Bật để luôn tải RAW Full-Res 100% cảm biến (tự động bật HQ khi zoom vào ảnh!) [Phím H]")
+        self.btn_loupe_hq.toggled.connect(self._on_loupe_hq_toggled)
+
+        self.btn_loupe_1to1 = QPushButton(" Soi 1:1 (Z)")
+        self.btn_loupe_1to1.setFixedHeight(30)
+        self.btn_loupe_1to1.setIcon(make_icon("loupe", "#cbd5e1", 14))
+        self.btn_loupe_1to1.clicked.connect(lambda: self.loupe_canvas.toggle_1to1())
+
+        self.btn_loupe_peak = QPushButton(" Báo nét (K)")
+        self.btn_loupe_peak.setFixedHeight(30)
+        self.btn_loupe_peak.setIcon(make_icon("peak", "#86efac", 14))
+        self.btn_loupe_peak.setCheckable(True)
+        self.btn_loupe_peak.toggled.connect(lambda ch: self.loupe_canvas.set_focus_peaking(ch))
+
+        b_l_exp = QPushButton(" Xuất JPG Nét")
+        b_l_exp.setFixedHeight(30)
+        b_l_exp.setIcon(make_icon("export", "#090c10", 14))
+        b_l_exp.setObjectName("GoldBtn")
+        b_l_exp.clicked.connect(lambda: self._run_modal_dialog(dlgs.ExportJpgDialog(self, default_scope="selected", parent=self)))
+
+        lbl_lay.addWidget(b_back)
+        lbl_lay.addSpacing(6)
+        lbl_lay.addWidget(self.lbl_loupe_title, 1)
+        lbl_lay.addWidget(self.cmb_loupe_color)
+        lbl_lay.addWidget(self.btn_loupe_hq)
+        lbl_lay.addWidget(self.btn_loupe_1to1)
+        lbl_lay.addWidget(self.btn_loupe_peak)
+        lbl_lay.addWidget(b_l_exp)
+        lpl.addWidget(loupe_bar)
+
+        self.loupe_canvas = LoupeCanvas(self, sync_peer=False)
+        self.loupe_canvas.need_full_res.connect(self._request_full_res_current)
+        self.loupe_canvas.request_step.connect(self.step_photo)
+        lpl.addWidget(self.loupe_canvas, 1)
+
+        # Page 2: Synchronized Compare View
+        cmp_page = QWidget()
+        cml = QVBoxLayout(cmp_page)
+        cml.setContentsMargins(0, 0, 0, 0)
+        cml.setSpacing(0)
+
+        cmp_bar = QFrame()
+        cmp_bar.setObjectName("TopToolbar")
+        cmp_bar.setFixedHeight(42)
+        cbl = QHBoxLayout(cmp_bar)
+        cbl.setContentsMargins(12, 5, 12, 5)
+        b_cback = QPushButton(" Đóng so sánh (Esc / C)")
+        b_cback.setFixedHeight(30)
+        b_cback.setIcon(make_icon("back", "#cbd5e1", 14))
+        b_cback.clicked.connect(self.close_loupe_or_compare)
+        l_chint = QLabel("So sánh đồng bộ Zoom & Pan — cuộn chuột hoặc bấm Z để soi 1:1 cùng lúc trên tất cả ảnh")
+        l_chint.setStyleSheet("color: #94a3b8; font-size: 11px; background: transparent;")
+        cbl.addWidget(b_cback)
+        cbl.addSpacing(10)
+        cbl.addWidget(l_chint, 1)
+        cml.addWidget(cmp_bar)
+
+        self.cmp_grid_host = QWidget()
+        self.cmp_grid = QGridLayout(self.cmp_grid_host)
+        self.cmp_grid.setContentsMargins(4, 4, 4, 4)
+        self.cmp_grid.setSpacing(4)
+        cml.addWidget(self.cmp_grid_host, 1)
+
+        self.center_stack.addWidget(self.grid_list)
+        self.center_stack.addWidget(loupe_page)
+        self.center_stack.addWidget(cmp_page)
+
+        # ---- Collapsible Right EXIF Drawer ----
+        self.right_drawer = QFrame()
+        self.right_drawer.setObjectName("RightDrawer")
+        self.right_drawer.setFixedWidth(272)
+        self.right_drawer.setVisible(False)
+        rdl = QVBoxLayout(self.right_drawer)
+        rdl.setContentsMargins(13, 13, 13, 13)
+        rdl.setSpacing(10)
+
+        l_di = QLabel("THÔNG TIN ẢNH & EXIF")
+        l_di.setObjectName("SectionTitle")
+        rdl.addWidget(l_di)
+
+        self.lbl_exif_drawer = QLabel("Chọn một ảnh để xem thông số EXIF.")
+        self.lbl_exif_drawer.setWordWrap(True)
+        self.lbl_exif_drawer.setStyleSheet("font-size: 11.5px; line-height: 1.55; background: transparent;")
+        rdl.addWidget(self.lbl_exif_drawer)
+
+        l_qa = QLabel("THAO TÁC NHANH")
+        l_qa.setObjectName("SectionTitle")
+        rdl.addWidget(l_qa)
+
+        b_lr = QPushButton(" Mở bằng Lightroom / C1 (Ctrl+E)")
+        b_lr.setIcon(make_icon("lightroom", "#31a8ff", 16))
+        b_lr.clicked.connect(lambda: self.open_in_external_editor(photoshop=False))
+        b_ps = QPushButton(" Mở bằng Camera Raw / PS (Ctrl+R)")
+        b_ps.setIcon(make_icon("photoshop", "#38bdf8", 16))
+        b_ps.clicked.connect(lambda: self.open_in_external_editor(photoshop=True))
+        b_xmp = QPushButton(" Ghi file .XMP cho ảnh chọn")
+        b_xmp.setIcon(make_icon("check", "#4ade80", 14))
+        b_xmp.clicked.connect(self.write_xmp_selected)
+        for b in (b_lr, b_ps, b_xmp):
+            rdl.addWidget(b)
+        rdl.addStretch()
+
+        self.splitter.addWidget(self.left_sidebar)
+        self.splitter.addWidget(self.center_stack)
+        self.splitter.addWidget(self.right_drawer)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 0)
+        grid_ws_lay.addWidget(self.splitter, 1)
+
+        self.ai_cull_workspace = acw.AICullWorkspace(self)
+        self.main_workspace_stack.addWidget(grid_ws_page)
+        self.main_workspace_stack.addWidget(self.ai_cull_workspace)
+        outer.addWidget(self.main_workspace_stack, 1)
+
+        # ============== PRECISION TELEMETRY STATUS BAR ==============
+        sb = QStatusBar()
+        sb.setFixedHeight(27)
+        self.setStatusBar(sb)
+        self.lbl_status_left = QLabel("Sẵn sàng · Kéo thả thư mục ảnh RAW (.ARW, .CR3, .NEF, .RAF, .DNG) để duyệt siêu nét")
+        self.lbl_status_left.setFont(mono_font(8.2, QFont.Weight.DemiBold))
+        self.lbl_status_right = QLabel(f"Chu Toàn Foto  ·  CNT Pick v{reng.APP_VERSION_STR}")
+        self.lbl_status_right.setFont(mono_font(8.0, QFont.Weight.Bold))
+        self.lbl_status_right.setStyleSheet("color: #60a5fa; padding-right: 10px;")
+        sb.addWidget(self.lbl_status_left, 1)
+        sb.addPermanentWidget(self.lbl_status_right)
+
+    # ------------------------------------------------------------------
+    # Global Event Filter: Card Clicks + Auto-Blur Search + Bulletproof Keys!
+    # ------------------------------------------------------------------
+
+    def _is_typing_in_text_input(self) -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, (QLineEdit, QTextEdit, QSpinBox))
+
+    def _is_in_ai_studio(self) -> bool:
+        return hasattr(self, "main_workspace_stack") and self.main_workspace_stack.currentIndex() == 1
+
+    def _is_inside_search_box(self, widget) -> bool:
+        cur = widget
+        while cur is not None:
+            if isinstance(cur, (QLineEdit, QTextEdit, QSpinBox)):
+                return True
+            cur = cur.parentWidget()
+        return False
+
+    def eventFilter(self, obj, event):
+        etype = event.type()
+
+        # 0. Bulletproof Ctrl+A / Ctrl+D interceptor (prevents Qt QListWidget ambiguous shortcut conflict!)
+        if etype in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress) and self.isActiveWindow():
+            if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and not (
+                event.modifiers() & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.ShiftModifier)
+            ):
+                k_code = event.key()
+                if k_code == Qt.Key.Key_A:
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    self._shortcut_select_all()
+                    return True
+                if k_code == Qt.Key.Key_D:
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    self._shortcut_clear_selection()
+                    return True
+
+        # 1. Direct clicks on Tag Checkbox, AI Keep/Reject Badge & 5 Stars inside Grid Cards
+        if obj is self.grid_list.viewport() and etype == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.grid_list.setFocus(Qt.FocusReason.MouseFocusReason)
+                pos = event.position().toPoint()
+                m_idx = self.grid_list.indexAt(pos)
+                if m_idx.isValid():
+                    rec_idx = m_idx.data(ROLE_ITEM_IDX)
+                    v_rect = self.grid_list.visualRect(m_idx).adjusted(4, 4, -4, -4)
+                    if isinstance(rec_idx, int) and 0 <= rec_idx < len(self.items) and self.items[rec_idx].ai_analyzed:
+                        if self.card_delegate.ai_badge_rect_in(v_rect).contains(pos):
+                            self.set_ai_keep_for_indices([rec_idx], bool(self.items[rec_idx].is_ai_reject))
+                            return True
+                    if self.card_delegate.checkbox_rect_in(v_rect).contains(pos):
+                        if isinstance(rec_idx, int) and 0 <= rec_idx < len(self.items):
+                            self.items[rec_idx].tagged = not self.items[rec_idx].tagged
+                            reng.write_xmp_metadata(self.items[rec_idx])
+                            self.grid_list.viewport().update()
+                            self._update_status_bar()
+                            return True
+                    st_rect = self.card_delegate.stars_rect_in(v_rect)
+                    if st_rect.contains(pos):
+                        star_clicked = max(1, min(5, int((pos.x() - st_rect.left()) / 13) + 1))
+                        if isinstance(rec_idx, int) and 0 <= rec_idx < len(self.items):
+                            it = self.items[rec_idx]
+                            it.rating = 0 if it.rating == star_clicked else star_clicked
+                            reng.write_xmp_metadata(it)
+                            self.grid_list.viewport().update()
+                            self._update_status_bar()
+                            return True
+
+        # 2. Any Mouse Press in MainWindow outside txt_search immediately returns focus to photo workspace!
+        if etype == QEvent.Type.MouseButtonPress and self.isActiveWindow():
+            if QApplication.activePopupWidget() is None and isinstance(obj, QWidget):
+                if self.isAncestorOf(obj) and not self._is_inside_search_box(obj):
+                    if obj is not self.grid_list.viewport() and obj is not self.loupe_canvas and obj is not self.ai_cull_workspace.det_canvas and obj is not self.ai_cull_workspace.grid_view.viewport():
+                        QTimer.singleShot(0, self._restore_workspace_focus)
+
+        # 3. Restore focus cleanly whenever MainWindow becomes active (closing dialogs / returning from Explorer)
+        if obj is self and etype == QEvent.Type.WindowActivate:
+            if not self._is_typing_in_text_input():
+                QTimer.singleShot(0, self._restore_workspace_focus)
+
+        # 4. Global Key Guard when MainWindow is active (never gets trapped on buttons/dropdowns/splitters!)
+        if etype == QEvent.Type.KeyPress and self.isActiveWindow():
+            key = event.key()
+            if self._is_typing_in_text_input():
+                if key == Qt.Key.Key_Escape:
+                    self._restore_workspace_focus()
+                    return True
+                return super().eventFilter(obj, event)
+
+            if QApplication.activePopupWidget() is not None:
+                return super().eventFilter(obj, event)
+
+            if hasattr(self, "main_workspace_stack") and self.main_workspace_stack.currentIndex() == 1:
+                if self.ai_cull_workspace.handle_key_shortcut(key):
+                    return True
+                return super().eventFilter(obj, event)
+
+            cur_p = self.center_stack.currentIndex()
+            if cur_p == 1:  # Loupe View
+                if not self.loupe_canvas.hasFocus():
+                    self.loupe_canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+                if key in (Qt.Key.Key_Right, Qt.Key.Key_Down, Qt.Key.Key_PageDown):
+                    self.step_photo(1)
+                    return True
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Up, Qt.Key.Key_PageUp):
+                    self.step_photo(-1)
+                    return True
+            elif cur_p == 2:  # Compare View
+                if key in (Qt.Key.Key_Right, Qt.Key.Key_Down):
+                    self.step_photo(1)
+                    return True
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Up):
+                    self.step_photo(-1)
+                    return True
+            elif cur_p == 0:  # Grid View
+                if not self.grid_list.hasFocus():
+                    self.grid_list.setFocus(Qt.FocusReason.OtherFocusReason)
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Home, Qt.Key.Key_End, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+                    if self.visible_indices and self.grid_list.currentRow() < 0:
+                        self.grid_list.setCurrentRow(0)
+                        return True
+                    if obj is not self.grid_list:
+                        QApplication.sendEvent(self.grid_list, event)
+                        return True
+
+        return super().eventFilter(obj, event)
+
+    # ------------------------------------------------------------------
+    # Full Studio Keyboard Shortcuts
+    # ------------------------------------------------------------------
+
+    def _bind_shortcuts(self):
+        QShortcut(QKeySequence("Space"), self, self._shortcut_space_loupe)
+        QShortcut(QKeySequence("Return"), self, self._shortcut_space_loupe)
+        QShortcut(QKeySequence("Escape"), self, self._shortcut_escape)
+        QShortcut(QKeySequence("Z"), self, self._shortcut_zoom_1to1)
+        QShortcut(QKeySequence("H"), self, self._shortcut_hq_raw)
+        QShortcut(QKeySequence("K"), self, self._shortcut_focus_peaking)
+        QShortcut(QKeySequence("G"), self, self._shortcut_ai_keep_main)
+        QShortcut(QKeySequence("X"), self, self._shortcut_ai_reject_main)
+        QShortcut(QKeySequence("M"), self, self.toggle_loupe_color_mode)
+        QShortcut(QKeySequence("I"), self, lambda: self.btn_info.toggle() if not self._is_typing_in_text_input() else None)
+        QShortcut(QKeySequence("T"), self, self.toggle_tag_selected)
+        for s_n in range(6):
+            QShortcut(QKeySequence(str(s_n)), self, lambda v=s_n: self.set_rating_selected(v))
+        QShortcut(QKeySequence("6"), self, lambda: self.toggle_color_selected("red"))
+        QShortcut(QKeySequence("7"), self, lambda: self.toggle_color_selected("yellow"))
+        QShortcut(QKeySequence("8"), self, lambda: self.toggle_color_selected("green"))
+        QShortcut(QKeySequence("9"), self, lambda: self.toggle_color_selected("blue"))
+        QShortcut(QKeySequence("P"), self, lambda: self.toggle_color_selected("purple"))
+        QShortcut(QKeySequence("C"), self, self.toggle_compare_view)
+        QShortcut(QKeySequence("Delete"), self, self.delete_selected_to_trash)
+        QShortcut(QKeySequence("Ctrl+Shift+T"), self, self.select_all_tagged)
+        QShortcut(QKeySequence("Ctrl+O"), self, self.open_folder)
+        QShortcut(QKeySequence("Ctrl+J"), self, self.open_analyze_dialog)
+        QShortcut(QKeySequence("Ctrl+G"), self, self.open_import_dialog)
+        QShortcut(QKeySequence("Ctrl+E"), self, lambda: self.open_in_external_editor(photoshop=False))
+        QShortcut(QKeySequence("Ctrl+R"), self, lambda: self.open_in_external_editor(photoshop=True))
+        QShortcut(QKeySequence("Ctrl+Shift+Y"), self, lambda: self.transfer_selected(move=False))
+        QShortcut(QKeySequence("Ctrl+Shift+M"), self, lambda: self.transfer_selected(move=True))
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, self.open_batch_rename_dialog)
+        QShortcut(QKeySequence("Ctrl+Shift+O"), self, self.open_multicam_dialog)
+        QShortcut(QKeySequence("Ctrl+Shift+L"), self, self.open_client_number_dialog)
+        QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.open_export_jpg_dialog)
+
+    def _shortcut_space_loupe(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Space)
+            return
+        self.toggle_loupe_view()
+
+    def _shortcut_escape(self):
+        if self._is_typing_in_text_input():
+            self._restore_workspace_focus()
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Escape)
+            return
+        self.close_loupe_or_compare()
+
+    def _shortcut_focus_peaking(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_K)
+            return
+        self.btn_loupe_peak.toggle()
+
+    def _shortcut_hq_raw(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_H)
+            return
+        if self.center_stack.currentIndex() == 1:
+            self.btn_loupe_hq.toggle()
+
+    def _shortcut_ai_keep_main(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_G)
+            return
+        sel = [i for i in self.get_selected_indices() if self.items[i].ai_analyzed]
+        if sel:
+            self.set_ai_keep_for_indices(sel, True)
+
+    def _shortcut_ai_reject_main(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_X)
+            return
+        sel = [i for i in self.get_selected_indices() if self.items[i].ai_analyzed]
+        if sel:
+            self.set_ai_keep_for_indices(sel, False)
+
+    def set_ai_keep_for_indices(self, indices: List[int], keep: bool):
+        """Manual Keep/Reject override right from Main Grid — syncs live back into AI Studio & AI Learner!"""
+        changed = False
+        for idx in indices:
+            if 0 <= idx < len(self.items):
+                it = self.items[idx]
+                it.ai_analyzed = True
+                it.ai_decision_keep = bool(keep)
+                it.ai_reason_vi = "Bạn chọn Giữ từ Lưới chính" if keep else "Bạn chọn Loại từ Lưới chính"
+                changed = True
+        if changed and hasattr(self, "ai_cull_workspace"):
+            self.ai_cull_workspace.sync_manual_override_from_main(indices, keep)
+        if changed:
+            self.refresh_all_views()
+
+    def _shortcut_select_all(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit)):
+            fw.selectAll()
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.select_all_in_grid()
+            return
+        self.grid_list.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.grid_list.selectAll()
+        self._update_status_bar()
+
+    def _shortcut_clear_selection(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.clear_selection_in_grid()
+            return
+        self.grid_list.clearSelection()
+        self._update_status_bar()
+
+    # ------------------------------------------------------------------
+    # Sidebar: Open Folder Tree, Recent Folders, Drives
+    # ------------------------------------------------------------------
+
+    def _clear_layout(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+
+    def _go_parent_folder(self):
+        if not self.current_folder:
+            return
+        parent = os.path.dirname(os.path.abspath(self.current_folder).rstrip("\\/"))
+        if parent and os.path.isdir(parent) and os.path.normcase(parent) != os.path.normcase(self.current_folder):
+            self.load_folder(parent)
+        self._restore_workspace_focus()
+
+    def _refresh_sidebar_tree(self):
+        self._clear_layout(self.tree_box)
+        if not self.current_folder:
+            self.lbl_full_path.setText("Chưa mở thư mục nào")
+            if hasattr(self, "btn_up_dir"):
+                self.btn_up_dir.setEnabled(False)
+            return
+
+        abs_p = os.path.abspath(self.current_folder)
+        self.lbl_full_path.setText(abs_p)
+        if hasattr(self, "btn_up_dir"):
+            parent = os.path.dirname(abs_p.rstrip("\\/"))
+            self.btn_up_dir.setEnabled(bool(parent and os.path.normcase(parent) != os.path.normcase(abs_p)))
+
+        parts = []
+        cur = abs_p
+        while True:
+            head, tail = os.path.split(cur)
+            if tail:
+                parts.append((tail, cur))
+                cur = head
+            else:
+                if head:
+                    parts.append((head.rstrip("\\/"), head))
+                break
+        parts.reverse()
+
+        acc = self.settings.get("accent", "#3b82f6")
+        for depth, (name, full_p) in enumerate(parts[-6:]):
+            is_leaf = (os.path.normcase(full_p) == os.path.normcase(abs_p))
+            row_w = FolderTreeRow(depth=depth, name=name, full_path=full_p, is_leaf=is_leaf, count=len(self.items), accent=acc)
+            row_w.clicked.connect(self.load_folder)
+            self.tree_box.addWidget(row_w)
+
+    def _refresh_sidebar_recent_and_drives(self):
+        self._clear_layout(self.recent_box)
+        recents = self.settings.get("recent_folders", [])
+        for fp in recents[:5]:
+            nm = os.path.basename(fp.rstrip("\\/")) or fp
+            parent = os.path.dirname(fp)
+            b = QPushButton(f" {nm}\n {parent}")
+            b.setIcon(make_icon("folder", "#eab308", 14))
+            b.setProperty("sideItem", True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setToolTip(fp)
+            b.clicked.connect(lambda checked=False, p=fp: self.load_folder(p))
+            self.recent_box.addWidget(b)
+
+        self._clear_layout(self.drives_box)
+        for root_p, lbl, is_rem in reng.list_system_drives():
+            b = QPushButton(f" {lbl}")
+            b.setIcon(make_icon("sdcard" if is_rem else "drive", "#38bdf8" if is_rem else "#94a3b8", 14))
+            b.setProperty("sideItem", True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.clicked.connect(lambda checked=False, rp=root_p: self._open_drive_picker(rp))
+            self.drives_box.addWidget(b)
+
+    def _open_drive_picker(self, drive_root: str):
+        d = QFileDialog.getExistingDirectory(self, f"Chọn thư mục ảnh trong {drive_root}", drive_root)
+        if d:
+            self.load_folder(d)
+        self._restore_workspace_focus()
+
+    # ------------------------------------------------------------------
+    # Folder Loading, Filtering & Sorting
+    # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for url in event.mimeData().urls():
+            p = url.toLocalFile()
+            if os.path.isdir(p):
+                self.load_folder(p)
+                return
+            if os.path.isfile(p):
+                self.load_folder(os.path.dirname(p))
+                return
+
+    def open_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Chọn thư mục ảnh RAW / JPG", self.current_folder)
+        if d:
+            self.load_folder(d)
+        self._restore_workspace_focus()
+
+    def reload_current_folder(self):
+        if self.current_folder and os.path.isdir(self.current_folder):
+            self.load_folder(self.current_folder)
+        self._restore_workspace_focus()
+
+    def load_folder(self, folder: str):
+        if not folder or not os.path.isdir(folder):
+            return
+        if self._thumb_worker and self._thumb_worker.isRunning():
+            self._thumb_worker.cancel()
+            self._thumb_worker.wait(120)
+
+        self.current_folder = os.path.abspath(folder)
+        self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
+        self.settings["recent_folders"] = self.cfg_mgr.push_recent_folder(self.current_folder)
+        self.raw_decoder.clear_cache()
+        self._thumb_cache.clear()
+        self.ai_metrics_cache.clear()
+
+        fmode = str(self.cmb_ftype.currentData() or "paired")
+        self.items = reng.scan_folder_photos(self.current_folder, file_view_mode=fmode)
+        self.center_stack.setCurrentIndex(0)
+
+        self._refresh_sidebar_tree()
+        self._refresh_sidebar_recent_and_drives()
+        self._apply_filters(select_first=True)
+        self._start_thumb_worker()
+        if hasattr(self, "ai_cull_workspace"):
+            self.ai_cull_workspace.sync_folder_from_main()
+        self._restore_workspace_focus()
+
+    def _on_file_view_mode_changed(self):
+        self.settings["file_view_mode"] = str(self.cmb_ftype.currentData() or "paired")
+        self.cfg_mgr.save(self.settings)
+        if self.current_folder:
+            self.reload_current_folder()
+
+    def _start_thumb_worker(self):
+        if not self.items:
+            return
+        self._thumb_worker = ThumbAndExifWorker(self.items, max_edge=360, max_workers=6)
+        self._thumb_worker.thumb_ready.connect(self._on_thumb_ready)
+        self._thumb_worker.exif_progress.connect(self._on_exif_prog)
+        self._thumb_worker.start()
+
+    def _on_thumb_ready(self, path: str, qimg: QImage):
+        self._thumb_cache[path] = QPixmap.fromImage(qimg)
+        self.grid_list.viewport().update()
+        if hasattr(self, "ai_cull_workspace"):
+            self.ai_cull_workspace.on_thumb_updated()
+
+    def _on_exif_prog(self, done: int, total: int):
+        if done < total:
+            self._update_status_bar(extra=f"Đang đọc EXIF {done}/{total}...")
+        else:
+            self._update_status_bar()
+
+    def get_thumb(self, path: str) -> Optional[QPixmap]:
+        return self._thumb_cache.get(path)
+
+    def _on_thumb_size_changed(self, val: int):
+        self.settings["thumb_size"] = val
+        self.grid_list.doItemsLayout()
+
+    def _set_tag_filter(self, key: str):
+        self._tag_filter = key
+        self._apply_filters()
+        self._restore_workspace_focus()
+
+    def apply_ai_filter(self, ai_key: str):
+        idx = self.cmb_ai.findData(ai_key)
+        if idx >= 0:
+            self.cmb_ai.setCurrentIndex(idx)
+        self._apply_filters(select_first=True)
+        self._restore_workspace_focus()
+
+    def _apply_filters(self, select_first: bool = False, target_row: Optional[int] = None, preserve_scroll: bool = False):
+        prev = self.current_index
+        ai_f = str(self.cmb_ai.currentData() or "all")
+        st_f = str(self.cmb_star.currentData() or "all")
+        co_f = str(self.cmb_color.currentData() or "all")
+        q = self.txt_search.text().strip().lower()
+        sort_k = str(self.cmb_sort.currentData() or "date_asc")
+
+        matched = []
+        for i, it in enumerate(self.items):
+            if self._tag_filter == "tagged" and not it.tagged:
+                continue
+            if self._tag_filter == "untagged" and it.tagged:
+                continue
+            if ai_f == "ai_pass" and (not it.ai_analyzed or it.is_ai_reject):
+                continue
+            if ai_f == "ai_reject" and not it.is_ai_reject:
+                continue
+            if ai_f == "ai_best" and not it.is_best_in_group:
+                continue
+            if ai_f == "ai_dup" and it.dup_group_id < 0:
+                continue
+            if ai_f == "ai_blur" and not it.is_blurry:
+                continue
+            if ai_f == "ai_exp" and not it.exposure_issue:
+                continue
+            if ai_f == "ai_blink" and not it.is_blink:
+                continue
+            if st_f == "0" and it.rating != 0:
+                continue
+            if st_f in ("1", "2", "3", "4", "5") and it.rating < int(st_f):
+                continue
+            if co_f == "none" and it.color_label != "":
+                continue
+            if co_f not in ("all", "none") and it.color_label != co_f:
+                continue
+            if q and q not in it.display_name.lower():
+                continue
+            matched.append(i)
+
+        if sort_k == "date_asc":
+            matched.sort(key=lambda i: (self.items[i].capture_ts, self.items[i].display_name))
+        elif sort_k == "date_desc":
+            matched.sort(key=lambda i: (-self.items[i].capture_ts, self.items[i].display_name))
+        elif sort_k == "name_asc":
+            matched.sort(key=lambda i: self.items[i].display_name.lower())
+        elif sort_k == "name_desc":
+            matched.sort(key=lambda i: self.items[i].display_name.lower(), reverse=True)
+        elif sort_k == "sharp_desc":
+            matched.sort(key=lambda i: -self.items[i].sharpness_score)
+
+        vscroll = self.grid_list.verticalScrollBar().value() if preserve_scroll else 0
+        self.grid_list.blockSignals(True)
+        self.grid_list.clear()
+        self.visible_indices = matched
+        for idx in matched:
+            li = QListWidgetItem()
+            li.setData(ROLE_ITEM_IDX, idx)
+            self.grid_list.addItem(li)
+        self.grid_list.blockSignals(False)
+
+        if matched:
+            if target_row is not None:
+                row = max(0, min(len(matched) - 1, int(target_row)))
+            elif not select_first and prev in matched:
+                row = matched.index(prev)
+            else:
+                row = 0
+            self.grid_list.setCurrentRow(row)
+            if preserve_scroll:
+                self.grid_list.verticalScrollBar().setValue(vscroll)
+                cur_it = self.grid_list.item(row)
+                if cur_it is not None:
+                    self.grid_list.scrollToItem(cur_it, QAbstractItemView.ScrollHint.EnsureVisible)
+            self._on_grid_row_changed(row)
+        else:
+            self.current_index = -1
+            if self.center_stack.currentIndex() != 0:
+                self.center_stack.setCurrentIndex(0)
+        self._update_status_bar()
+
+    def refresh_all_views(self):
+        self.grid_list.viewport().update()
+        self.loupe_canvas.update()
+        self._update_status_bar()
+
+    def get_selected_indices(self) -> List[int]:
+        rows = sorted({idx.row() for idx in self.grid_list.selectedIndexes()})
+        res = [self.visible_indices[r] for r in rows if 0 <= r < len(self.visible_indices)]
+        if not res and 0 <= self.current_index < len(self.items):
+            res = [self.current_index]
+        return res
+
+    def select_item_indices(self, target_indices: List[int]):
+        tset = set(target_indices)
+        self.grid_list.clearSelection()
+        first_row = -1
+        for row, idx in enumerate(self.visible_indices):
+            if idx in tset:
+                self.grid_list.item(row).setSelected(True)
+                if first_row < 0:
+                    first_row = row
+        if first_row >= 0:
+            self.grid_list.scrollToItem(self.grid_list.item(first_row))
+        self._update_status_bar()
+        self._restore_workspace_focus()
+
+    def select_all_tagged(self):
+        self.select_item_indices([i for i, x in enumerate(self.items) if x.tagged])
+
+    def _on_grid_row_changed(self, row: int):
+        if row < 0 or row >= len(self.visible_indices):
+            return
+        self.current_index = self.visible_indices[row]
+        it = self.items[self.current_index]
+        if self.right_drawer.isVisible():
+            self._update_exif_drawer(it)
+        if self.center_stack.currentIndex() == 1:
+            self._load_loupe_for_index(self.current_index, reset_view=True)
+        self._update_status_bar()
+
+    def _update_exif_drawer(self, it: reng.PhotoItem):
+        info = reng.inspect_photo_details(it)
+        if it.ai_analyzed:
+            dec_lbl = "✕ LOẠI" if it.is_ai_reject else "✓ GIỮ"
+            rs_tail = f" ({it.ai_reason_vi})" if it.ai_reason_vi else ""
+            ai_s = f"• AI: <b>{dec_lbl}</b>{rs_tail}<br>• Độ nét mắt/mặt: {it.sharpness_score:.1f}"
+        else:
+            ai_s = "• AI: Chưa phân tích (Ctrl+J)"
+        col_nm = reng.COLOR_LABELS[it.color_label][0] if it.color_label in reng.COLOR_LABELS else "Không"
+        self.lbl_exif_drawer.setText(
+            f"<b>{info['filename']}</b><br>"
+            f"• Dung lượng: {info['size_mb']}<br>"
+            f"• Máy ảnh: {info['camera']}<br>"
+            f"• Ống kính: {info['lens']}<br>"
+            f"• Thông số: {info['settings']}<br>"
+            f"• Ngày chụp: {info['date']}<br>"
+            f"• Tag: {'Có' if it.tagged else 'Không'} · Sao: {it.rating}★ · Nhãn: {col_nm}<br>"
+            f"{ai_s}"
+        )
+
+    def _update_status_bar(self, extra: str = ""):
+        tot = len(self.items)
+        n_vis = len(self.visible_indices)
+        n_sel = len(self.get_selected_indices()) if self.items else 0
+        n_tag = sum(1 for x in self.items if x.tagged)
+        cur_pos = (self.visible_indices.index(self.current_index) + 1) if (self.current_index in self.visible_indices) else 0
+        pos_txt = f"{cur_pos}/{n_vis}" if n_vis == tot else f"{cur_pos}/{n_vis} (tổng {tot})"
+        tail = f"  ·  {extra}" if extra else ""
+        self.lbl_status_left.setText(f"{pos_txt} ảnh  ·  {n_sel} đã chọn  ·  {n_tag} đã tag{tail}")
+
+    # ------------------------------------------------------------------
+    # Ultra-Sharp 3-Tier Loupe & Synchronized 2–4 Photo Compare View
+    # ------------------------------------------------------------------
+
+    def _cur_raw_decode_params(self) -> Tuple[str, str, float, float, bool]:
+        m = self.settings.get("raw_quality_mode", "smart")
+        cm = str(self.settings.get("raw_color_mode", "camera_match"))
+        manual_hq = bool(hasattr(self, "btn_loupe_hq") and self.btn_loupe_hq.isChecked())
+        if manual_hq:
+            tier = "full_raw"
+            if cm == "embedded":
+                cm = "camera_match"
+        elif cm == "embedded" or m == "embedded_only":
+            tier = "embedded"
+        elif m == "always_full":
+            tier = "full_raw"
+        else:
+            tier = "half_raw"
+        sharp = float(self.settings.get("raw_sharpen_pct", 34)) / 100.0
+        contrast = 0.08 if self.settings.get("raw_contrast_polish", True) else 0.0
+        prefer_jpg = bool(self.settings.get("prefer_paired_jpg", True))
+        return tier, cm, sharp, contrast, prefer_jpg
+
+    def _on_loupe_hq_toggled(self, on: bool):
+        if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+            if on:
+                self._request_full_res_current(auto_triggered=False)
+            else:
+                self._load_loupe_for_index(self.current_index, reset_view=False)
+        self._restore_workspace_focus()
+
+    def _on_loupe_color_mode_changed(self):
+        cm = str(self.cmb_loupe_color.currentData() or "camera_match")
+        self.settings["raw_color_mode"] = cm
+        self.cfg_mgr.save(self.settings)
+        if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+            self._load_loupe_for_index(self.current_index, reset_view=False)
+        self._restore_workspace_focus()
+
+    def toggle_loupe_color_mode(self):
+        if self._is_typing_in_text_input() or self.center_stack.currentIndex() != 1:
+            return
+        cur = str(self.cmb_loupe_color.currentData() or "camera_match")
+        nxt = "embedded" if cur != "embedded" else "camera_match"
+        idx = self.cmb_loupe_color.findData(nxt)
+        if idx >= 0:
+            self.cmb_loupe_color.setCurrentIndex(idx)
+
+    def toggle_loupe_view(self):
+        if self.center_stack.currentIndex() == 1:
+            self.close_loupe_or_compare()
+        else:
+            self.open_loupe_view()
+
+    def open_loupe_view(self):
+        if self.current_index < 0 or self.current_index >= len(self.items):
+            return
+        self.center_stack.setCurrentIndex(1)
+        self._load_loupe_for_index(self.current_index, reset_view=True)
+        self._restore_workspace_focus()
+
+    def close_loupe_or_compare(self):
+        if self.center_stack.currentIndex() != 0:
+            self.center_stack.setCurrentIndex(0)
+            self._restore_workspace_focus()
+
+    def _shortcut_zoom_1to1(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Z)
+            return
+        if self.center_stack.currentIndex() == 1:
+            self.loupe_canvas.toggle_1to1()
+        elif self.center_stack.currentIndex() == 2 and self._compare_canvases:
+            self._compare_canvases[0].toggle_1to1()
+
+    def _load_loupe_for_index(self, idx: int, reset_view: bool = True):
+        it = self.items[idx]
+        self.lbl_loupe_title.setText(f"{it.display_name}  ({it.badge_type} · {it.file_size_mb:.1f} MB)")
+        tier, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
+
+        cached_full = self.raw_decoder.get_cached(it.primary_path, "full_raw", cm)
+        cached_best = cached_full if (cached_full and tier != "embedded") else self.raw_decoder.get_cached(it.primary_path, tier, cm)
+        if cached_best is not None:
+            qi, lbl, _, _ = cached_best
+            self.loupe_canvas.set_photo(it, qi, lbl, upgrading=False, reset_view=reset_view)
+        else:
+            cached_emb = self.raw_decoder.get_cached(it.primary_path, "embedded", "embedded")
+            if cached_emb is not None:
+                qi, lbl, _, _ = cached_emb
+                self.loupe_canvas.set_photo(it, qi, lbl, upgrading=(tier != "embedded"), reset_view=reset_view)
+            else:
+                pm_th = self.get_thumb(it.primary_path)
+                if pm_th is not None and not pm_th.isNull():
+                    self.loupe_canvas.set_photo(it, pm_th.toImage(), "Đang đọc ảnh...", upgrading=True, reset_view=reset_view)
+                self.raw_decoder.request(it, "embedded", "embedded", priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
+            if tier != "embedded":
+                self.raw_decoder.request(it, tier, cm, priority=1, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
+
+        if idx in self.visible_indices:
+            row = self.visible_indices.index(idx)
+            pf_tier = "embedded" if tier == "embedded" else "half_raw"
+            pf_cm = "embedded" if tier == "embedded" else cm
+            for prio, off in enumerate((1, 2, -1, 3), start=3):
+                r2 = row + off
+                if 0 <= r2 < len(self.visible_indices):
+                    self.raw_decoder.request(self.items[self.visible_indices[r2]], pf_tier, pf_cm, priority=prio, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
+
+    def _request_full_res_current(self, auto_triggered: bool = True):
+        """Auto-HQ RAW on Zoom (works even when HQ toggle is OFF or embedded_only is selected!)."""
+        if 0 <= self.current_index < len(self.items):
+            _, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
+            hq_cm = "camera_match" if cm == "embedded" else cm
+            it = self.items[self.current_index]
+            cached_f = self.raw_decoder.get_cached(it.primary_path, "full_raw", hq_cm)
+            if cached_f is not None:
+                prefix = "★ Tự động HQ RAW" if (auto_triggered and not self.btn_loupe_hq.isChecked()) else "★ HQ RAW"
+                self.loupe_canvas.set_photo(it, cached_f[0], f"{prefix} ({cached_f[2]}×{cached_f[3]})", upgrading=False, reset_view=False)
+                return
+            self.loupe_canvas._upgrading = True
+            self.loupe_canvas.update()
+            self.raw_decoder.request(it, "full_raw", hq_cm, priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=False)
+
+    def _on_raw_decode_failed(self, path: str, tier: str, cm: str):
+        if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+            if self.items[self.current_index].primary_path == path:
+                self.loupe_canvas._upgrading = False
+                self.loupe_canvas.update()
+
+    def _on_raw_decoded(self, path: str, tier: str, cm: str, qi: QImage, label: str, w: int, h: int, ms: float):
+        if hasattr(self, "ai_cull_workspace") and self._is_in_ai_studio():
+            self.ai_cull_workspace.on_hq_raw_ready(path, tier, cm, qi, label, ms)
+        if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+            it = self.items[self.current_index]
+            if it.primary_path == path:
+                target_t, target_cm, _, _, _ = self._cur_raw_decode_params()
+                hq_cm = "camera_match" if target_cm == "embedded" else target_cm
+                if tier == "full_raw" and cm == hq_cm:
+                    auto_z = (self.loupe_canvas._zoom >= 1.30 and not self.btn_loupe_hq.isChecked())
+                    tag_hq = f"★ Tự động HQ RAW ({w}×{h}) · {ms:.0f}ms" if auto_z else f"★ HQ RAW ({w}×{h}) · {ms:.0f}ms"
+                    self.loupe_canvas.set_photo(it, qi, tag_hq, upgrading=False, reset_view=False)
+                    return
+                if tier != "embedded" and cm != target_cm:
+                    return
+                if tier == "embedded" and target_t != "embedded":
+                    if self.raw_decoder.get_cached(path, "half_raw", target_cm) or self.raw_decoder.get_cached(path, "full_raw", hq_cm):
+                        return
+                if tier == "half_raw" and self.raw_decoder.get_cached(path, "full_raw", hq_cm):
+                    return
+                still_up = (tier == "embedded" and target_t != "embedded")
+                self.loupe_canvas.set_photo(it, qi, f"{label} · {ms:.0f}ms", upgrading=still_up, reset_view=False)
+
+        if self.center_stack.currentIndex() == 2:
+            _, target_cm, _, _, _ = self._cur_raw_decode_params()
+            for c_idx, cv_w in zip(self._compare_indices, self._compare_canvases):
+                if self.items[c_idx].primary_path == path and (cm == target_cm or tier == "embedded"):
+                    if tier == "embedded" and (self.raw_decoder.get_cached(path, "half_raw", target_cm) or self.raw_decoder.get_cached(path, "full_raw", target_cm)):
+                        continue
+                    cv_w.set_photo(self.items[c_idx], qi, f"{self.items[c_idx].stem} · {label}", upgrading=False, reset_view=False)
+
+    def toggle_compare_view(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        if self.center_stack.currentIndex() == 2:
+            self.close_loupe_or_compare()
+            return
+        sel = self.get_selected_indices()[:4]
+        if len(sel) < 2 and self.current_index in self.visible_indices:
+            r = self.visible_indices.index(self.current_index)
+            if r + 1 < len(self.visible_indices):
+                sel = [self.visible_indices[r], self.visible_indices[r + 1]]
+        if len(sel) < 2:
+            QMessageBox.information(self, "So sánh ảnh", "Giữ Ctrl / Shift chọn 2 đến 4 ảnh rồi bấm phím C để so sánh.")
+            self._restore_workspace_focus()
+            return
+
+        self._clear_layout(self.cmp_grid)
+        self._compare_indices = sel
+        self._compare_canvases = []
+        tier, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
+        cmp_tier = "embedded" if tier == "embedded" else "half_raw"
+        cmp_cm = "embedded" if tier == "embedded" else cm
+
+        cols = 2
+        for pos_i, rec_idx in enumerate(sel):
+            it = self.items[rec_idx]
+            cv_w = LoupeCanvas(self, sync_peer=True)
+            cv_w.sync_transform.connect(lambda z, px, py, src=cv_w: self._sync_compare_canvases(src, z, px, py))
+            cv_w.need_full_res.connect(lambda item_i=it: self.raw_decoder.request(item_i, "full_raw", cmp_cm, priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg))
+            self._compare_canvases.append(cv_w)
+            self.cmp_grid.addWidget(cv_w, pos_i // cols, pos_i % cols)
+
+            cached = self.raw_decoder.get_cached(it.primary_path, "full_raw", cmp_cm) or self.raw_decoder.get_cached(it.primary_path, cmp_tier, cmp_cm)
+            if cached:
+                cv_w.set_photo(it, cached[0], f"{it.stem} · {cached[1]}", upgrading=False, reset_view=True)
+            else:
+                pm_th = self.get_thumb(it.primary_path)
+                if pm_th and not pm_th.isNull():
+                    cv_w.set_photo(it, pm_th.toImage(), f"{it.stem} · Đang đọc RAW...", upgrading=True, reset_view=True)
+                self.raw_decoder.request(it, cmp_tier, cmp_cm, priority=1, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
+
+        self.center_stack.setCurrentIndex(2)
+        self._restore_workspace_focus()
+
+    def _sync_compare_canvases(self, sender: LoupeCanvas, zoom: float, pan_xn: float, pan_yn: float):
+        for cv_w in self._compare_canvases:
+            if cv_w is not sender:
+                cv_w.apply_synced_view(zoom, pan_xn, pan_yn)
+
+    def step_photo(self, delta: int):
+        if not self.visible_indices:
+            return
+        row = self.grid_list.currentRow()
+        if row < 0:
+            row = 0
+        nr = max(0, min(len(self.visible_indices) - 1, row + delta))
+        self.grid_list.clearSelection()
+        self.grid_list.setCurrentRow(nr)
+
+    # ------------------------------------------------------------------
+    # Rating, Tagging, Color Labels, Context Menu & External Editors
+    # ------------------------------------------------------------------
+
+    def toggle_tag_selected(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        new_val = not self.items[sel[0]].tagged
+        for idx in sel:
+            self.items[idx].tagged = new_val
+            reng.write_xmp_metadata(self.items[idx])
+        self.refresh_all_views()
+        if len(sel) == 1 and self.settings.get("auto_advance", False):
+            self.step_photo(1)
+
+    def set_rating_selected(self, stars: int):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            if stars == 1:
+                self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_1)
+            elif stars == 0:
+                self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_0)
+            return
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        for idx in sel:
+            self.items[idx].rating = max(0, min(5, stars))
+            reng.write_xmp_metadata(self.items[idx])
+        self.refresh_all_views()
+        if len(sel) == 1 and self.settings.get("auto_advance", False):
+            self.step_photo(1)
+
+    def toggle_color_selected(self, color_key: str):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        cur = self.items[sel[0]].color_label
+        new_c = "" if cur == color_key else color_key
+        for idx in sel:
+            self.items[idx].color_label = new_c
+            reng.write_xmp_metadata(self.items[idx])
+        self.refresh_all_views()
+
+    def write_xmp_selected(self):
+        sel = self.get_selected_indices()
+        cnt = sum(1 for i in sel if reng.write_xmp_metadata(self.items[i], always_for_jpg=True))
+        self._update_status_bar(extra=f"✓ Đã ghi {cnt} file .XMP")
+        self._restore_workspace_focus()
+
+    def open_in_external_editor(self, photoshop: bool = False, item_indices: Optional[List[int]] = None):
+        if item_indices is not None:
+            sel = [i for i in item_indices if 0 <= i < len(self.items)]
+        elif self._is_in_ai_studio():
+            sel = self.ai_cull_workspace.get_selected_item_indices()
+        else:
+            sel = self.get_selected_indices()
+
+        if not sel:
+            QMessageBox.information(self, "Chưa chọn ảnh", "Hãy chọn ít nhất 1 ảnh (hoặc bấm Ctrl+A) rồi mở bằng Lightroom / Photoshop.")
+            self._restore_workspace_focus()
+            return
+
+        exe = self.settings.get("photoshop_path" if photoshop else "editor_path", "").strip()
+        if not exe or not os.path.isfile(exe):
+            app_label = "Photoshop.exe" if photoshop else "Lightroom.exe / CaptureOne.exe"
+            ans = QMessageBox.question(
+                self,
+                f"Chưa chọn đường dẫn {app_label}",
+                f"Chưa tìm thấy {app_label}. Bạn có muốn chọn file .exe của phần mềm ngay bây giờ không?",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                picked, _ = QFileDialog.getOpenFileName(
+                    self, f"Chọn file {app_label}", r"C:\Program Files\Adobe", "Ứng dụng (*.exe)"
+                )
+                if picked and os.path.isfile(picked):
+                    exe = picked
+                    self.settings["photoshop_path" if photoshop else "editor_path"] = exe
+                    self.cfg_mgr.save(self.settings)
+                else:
+                    self._restore_workspace_focus()
+                    return
+            else:
+                self._restore_workspace_focus()
+                return
+
+        paths = [self.items[i].raw_path or self.items[i].primary_path for i in sel if os.path.isfile(self.items[i].raw_path or self.items[i].primary_path)]
+        if not paths:
+            self._restore_workspace_focus()
+            return
+
+        # Respect Windows CreateProcessW 32,767-char command line limit cleanly by batching ~22,000 chars per call
+        batches: List[List[str]] = []
+        cur_batch: List[str] = []
+        cur_len = len(exe) + 16
+        for p_item in paths:
+            add_len = len(p_item) + 4
+            if cur_batch and (cur_len + add_len > 22000):
+                batches.append(cur_batch)
+                cur_batch = [p_item]
+                cur_len = len(exe) + 16 + add_len
+            else:
+                cur_batch.append(p_item)
+                cur_len += add_len
+        if cur_batch:
+            batches.append(cur_batch)
+
+        try:
+            for b_paths in batches:
+                subprocess.Popen([exe] + b_paths)
+            app_nm = "Photoshop" if photoshop else os.path.splitext(os.path.basename(exe))[0]
+            self._update_status_bar(extra=f"✓ Đã gửi {len(paths)} ảnh sang {app_nm}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Không mở được ứng dụng", str(exc))
+        self._restore_workspace_focus()
+
+    def _remove_items_in_place(self, removed_indices: List[int], status_note: str = ""):
+        """
+        Removes deleted/moved photos IN-PLACE without reloading the folder or losing scroll/Loupe position!
+        - Keeps all remaining cached thumbnails & decoded RAW buffers in RAM (0ms instant!)
+        - Stays right at the next photo in Grid OR Loupe view (never jumps back to photo #1!)
+        """
+        rm_set = set(removed_indices)
+        if not rm_set:
+            return
+
+        cur_mode = self.center_stack.currentIndex()
+        sel_rows = sorted({idx.row() for idx in self.grid_list.selectedIndexes()})
+        anchor_row = sel_rows[0] if sel_rows else max(0, self.grid_list.currentRow())
+
+        # Remove ONLY deleted paths from thumbnail cache & rebuild surviving items + AI metrics map
+        new_items: List[reng.PhotoItem] = []
+        old_to_new: Dict[int, int] = {}
+        for old_i, it in enumerate(self.items):
+            if old_i in rm_set:
+                self._thumb_cache.pop(it.primary_path, None)
+            else:
+                old_to_new[old_i] = len(new_items)
+                new_items.append(it)
+
+        self.items = new_items
+        if self.ai_metrics_cache:
+            self.ai_metrics_cache = {
+                old_to_new[k]: v for k, v in self.ai_metrics_cache.items() if k in old_to_new
+            }
+
+        # Update Compare view if active
+        if cur_mode == 2:
+            self._compare_indices = [old_to_new[i] for i in self._compare_indices if i in old_to_new]
+            if len(self._compare_indices) < 2:
+                self.center_stack.setCurrentIndex(0)
+
+        self._refresh_sidebar_tree()
+        self._apply_filters(select_first=False, target_row=anchor_row, preserve_scroll=(cur_mode == 0))
+        if cur_mode == 2 and len(self._compare_indices) >= 2:
+            self.select_item_indices(self._compare_indices)
+            self.center_stack.setCurrentIndex(0)
+            self.toggle_compare_view()
+        if status_note:
+            self._update_status_bar(extra=status_note)
+
+    def transfer_selected(self, move: bool = False):
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        items = [self.items[i] for i in sel]
+        title = f"Chọn thư mục đích để {'DI CHUYỂN' if move else 'COPY'} {len(items)} ảnh"
+        dst = QFileDialog.getExistingDirectory(self, title, self.current_folder)
+        if not dst:
+            self._restore_workspace_focus()
+            return
+        ok_c, fail_c = reng.transfer_photo_items(items, dst, move=move, include_xmp=True)
+        QMessageBox.information(self, "Hoàn tất", f"Đã {'di chuyển' if move else 'copy'} {ok_c} ảnh (kèm RAW+JPG+XMP). Lỗi: {fail_c}.")
+        if move and ok_c > 0:
+            actually_gone = [i for i in sel if not os.path.exists(self.items[i].primary_path)]
+            self._remove_items_in_place(actually_gone or sel, status_note=f"Đã di chuyển {ok_c} ảnh.")
+        self._restore_workspace_focus()
+
+    def delete_selected_to_trash(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Chuyển vào Thùng rác",
+            f"Bạn có chắc muốn chuyển {len(sel)} ảnh đang chọn (gồm cả cặp RAW+JPG) vào Thùng rác?",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            targets = [self.items[i] for i in sel]
+            ok_c, _ = reng.move_items_to_recycle_or_trash(targets, self.current_folder)
+            actually_gone = [i for i in sel if not os.path.exists(self.items[i].primary_path)]
+            self._remove_items_in_place(actually_gone or sel, status_note=f"Đã chuyển {ok_c} ảnh vào Thùng rác.")
+        self._restore_workspace_focus()
+
+    def _show_context_menu(self, pos: QPoint):
+        sel = self.get_selected_indices()
+        if not sel:
+            return
+        n = len(sel)
+        m = QMenu(self)
+        m.addAction("Xem lớn siêu nét — Loupe (Space)", self.open_loupe_view)
+        m.addAction("So sánh 2–4 ảnh đang chọn (C)", self.toggle_compare_view)
+        m.addSeparator()
+        if any(self.items[i].ai_analyzed for i in sel):
+            m.addAction(f"✓ Đánh dấu AI Giữ ({n} ảnh)   [G]", lambda: self.set_ai_keep_for_indices(sel, True))
+            m.addAction(f"✕ Đánh dấu AI Loại ({n} ảnh)   [X]", lambda: self.set_ai_keep_for_indices(sel, False))
+            m.addSeparator()
+        m.addAction(f"Tag / Bỏ tag ({n} ảnh)   [T]", self.toggle_tag_selected)
+
+        m_st = m.addMenu("Chấm sao (0–5★)")
+        for k in range(5, -1, -1):
+            m_st.addAction(("★" * k if k else "Xóa sao (0)"), lambda v=k: self.set_rating_selected(v))
+
+        m_co = m.addMenu("Gắn nhãn màu (6, 7, 8, 9, P)")
+        for ck, (cn, _, _) in reng.COLOR_LABELS.items():
+            m_co.addAction(f"● Nhãn {cn}", lambda k=ck: self.toggle_color_selected(k))
+        m_co.addAction("Bỏ nhãn màu", lambda: self.toggle_color_selected(""))
+
+        m.addSeparator()
+        m.addAction("Xuất JPG Siêu Nét từ RAW...   [Ctrl+Shift+S]", lambda: self._run_modal_dialog(dlgs.ExportJpgDialog(self, default_scope="selected", parent=self)))
+        m.addAction("Mở bằng Lightroom / Capture One   [Ctrl+E]", lambda: self.open_in_external_editor(photoshop=False))
+        m.addAction("Mở bằng Photoshop Camera Raw   [Ctrl+R]", lambda: self.open_in_external_editor(photoshop=True))
+        m.addAction("Ghi metadata ra file .XMP", self.write_xmp_selected)
+        m.addSeparator()
+        m.addAction(f"Copy {n} ảnh tới...   [Ctrl+Shift+Y]", lambda: self.transfer_selected(move=False))
+        m.addAction(f"Di chuyển {n} ảnh tới...   [Ctrl+Shift+M]", lambda: self.transfer_selected(move=True))
+        m.addAction(f"Đổi tên hàng loạt ({n} ảnh)...   [Ctrl+Shift+R]", self.open_batch_rename_dialog)
+        m.addAction("Mở thư mục chứa file trong Explorer", lambda: dlgs.open_in_explorer(os.path.dirname(self.items[sel[0]].primary_path)))
+        m.addSeparator()
+        m.addAction(f"Chuyển {n} ảnh vào Thùng rác   [Del]", self.delete_selected_to_trash)
+        m.exec(self.grid_list.viewport().mapToGlobal(pos))
+        self._restore_workspace_focus()
+
+    # ------------------------------------------------------------------
+    # Dialog Launchers (All guaranteed to restore workspace keyboard focus!)
+    # ------------------------------------------------------------------
+
+    def open_ai_models_dialog(self):
+        self._run_modal_dialog(dlgs.AIModelsDialog(self, self))
+        self.refresh_ai_models_pill()
+
+    def get_update_url(self) -> str:
+        saved = str(self.settings.get("update_url", "")).strip()
+        return saved or reng.DEFAULT_UPDATE_URL.strip()
+
+    def _check_update_silently(self):
+        if not bool(self.settings.get("auto_check_update", True)):
+            return
+        url = self.get_update_url()
+        if not url:
+            return
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            return
+        self._update_check_worker = dlgs.UpdateCheckThread(url)
+        self._update_check_worker.checked.connect(self.on_update_info_received)
+        self._update_check_worker.start()
+
+    def on_update_info_received(self, info: Dict[str, Any]):
+        self._update_info = info
+        if not hasattr(self, "btn_update_pill"):
+            return
+        if info.get("ok") and info.get("has_update"):
+            ver = str(info.get("latest_version", ""))
+            self.btn_update_pill.setText(f" ● Bản mới v{ver}")
+            self.btn_update_pill.setIcon(make_icon("update", "#4ade80", 14))
+            self.btn_update_pill.setStyleSheet(
+                "background-color: rgba(16, 185, 129, 0.16); border: 1.5px solid #22c55e; "
+                "border-radius: 14px; color: #86efac; padding: 3px 11px; font-size: 11px; font-weight: 800;"
+            )
+            self.btn_update_pill.setToolTip(f"Đã có CNT Pick v{ver}! Bấm để cập nhật tự động 1 chạm.")
+        else:
+            self.btn_update_pill.setText(" Cập nhật")
+            self.btn_update_pill.setIcon(make_icon("update", "#cbd5e1", 14))
+            self.btn_update_pill.setStyleSheet("border-radius: 14px; font-weight: 700; font-size: 11px; padding: 3px 11px;")
+
+    def open_update_dialog(self):
+        self._run_modal_dialog(dlgs.UpdateDialog(self, initial_info=self._update_info, parent=self))
+
+    def switch_main_workspace(self, idx: int):
+        self.main_workspace_stack.setCurrentIndex(idx)
+        self.btn_ai_studio.setChecked(idx == 1)
+        if idx == 1:
+            self.ai_cull_workspace.sync_folder_from_main()
+        else:
+            self.refresh_all_views()
+            QTimer.singleShot(0, self._restore_workspace_focus)
+
+    def toggle_ai_studio_workspace(self):
+        cur = self.main_workspace_stack.currentIndex()
+        self.switch_main_workspace(0 if cur == 1 else 1)
+
+    def open_analyze_dialog(self):
+        self.switch_main_workspace(1)
+
+    def open_client_number_dialog(self):
+        self._run_modal_dialog(dlgs.ClientNumberFilterDialog(self, self))
+
+    def open_multicam_dialog(self):
+        self._run_modal_dialog(dlgs.MultiCamSortDialog(self, self))
+
+    def open_import_dialog(self):
+        self._run_modal_dialog(dlgs.ImportCardDialog(self, self))
+
+    def open_export_jpg_dialog(self):
+        if not self.items:
+            QMessageBox.information(self, "Chưa có ảnh", "Hãy mở thư mục ảnh trước khi xuất JPG.")
+            self._restore_workspace_focus()
+            return
+        self._run_modal_dialog(dlgs.ExportJpgDialog(self, default_scope="tagged", parent=self))
+
+    def open_batch_rename_dialog(self):
+        sel = self.get_selected_indices()
+        if sel:
+            self._run_modal_dialog(dlgs.BatchRenameDialog(self, [self.items[i] for i in sel], self))
+
+    def open_settings_dialog(self):
+        self._run_modal_dialog(dlgs.SettingsDialog(self, self))
+
+    def closeEvent(self, event):
+        if hasattr(self, "ai_cull_workspace"):
+            self.ai_cull_workspace.cancel_ai_scan()
+        if self._thumb_worker and self._thumb_worker.isRunning():
+            self._thumb_worker.cancel()
+        self.raw_decoder.stop_manager()
+        self.raw_decoder.wait(500)
+        self.cfg_mgr.save(self.settings)
+        super().closeEvent(event)
+
+
+def main():
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChuToanFoto.CNTPick.3")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName("CNT Pick")
+    app.setOrganizationName("Chu Toan Foto")
+    app.setWindowIcon(make_icon("logo", "#ffffff", 32))
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
