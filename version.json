@@ -1,6 +1,6 @@
 {
-  "version": "6.2.0",
-  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.2.0/CNT.Pick.exe",
-  "notes": "CNT Pick v6.2.0:\n- Hỗ trợ đặt làm trình xem ảnh mặc định Windows (thay Windows Photos / FastStone) + chạy nền khay hệ thống mở ảnh tức thì (<0.1s)\n- Bổ sung Chỉnh ánh sáng nhanh kiểu Lightroom (Tone & Presence: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze, Vibrance, Saturation)\n- Bổ sung Crop & Straighten trực tiếp trên ảnh (tỷ lệ, khóa tỷ lệ, xoay góc + Auto Straighten, Constrain to Image, lưới 1/3)\n- Lưu không phá hủy ra chuẩn Adobe .XMP (crs:*) và tự áp dụng khi Xuất JPG Siêu Nét\n- Khắc phục lỗi treo màn hình đen khi tự cập nhật 1 chạm",
+  "version": "6.2.1",
+  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.2.1/CNT.Pick.exe",
+  "notes": "tinh nang moi, thay phan xem anh mac dinh cua google",
   "sha256": ""
 }

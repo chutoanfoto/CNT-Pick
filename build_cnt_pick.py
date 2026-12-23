@@ -18,7 +18,7 @@ import zipfile
 from PIL import Image, ImageDraw
 
 APP_NAME = "CNT Pick"
-APP_VERSION = (6, 2, 0, 0)
+APP_VERSION = (6, 2, 1, 0)
 COMPANY_NAME = "Chu Toan Foto"
 FILE_DESC = "CNT Pick v6.2 Studio Pro - Duyet RAW Sieu Net, Loc Anh AI & Auto-Update"
 

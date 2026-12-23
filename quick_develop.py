@@ -1136,7 +1136,7 @@ if HAS_PYSIDE6:
             auto_row.addWidget(self.btn_auto_angle)
             cgl.addLayout(auto_row)
 
-            self.row_angle = _LrSliderRow("Angle", -45.0, 45.0, scale=20, dec=2)
+            self.row_angle = _LrSliderRow("Angle", -45.0, 45.0, scale=20, decimals=2)
             self.row_angle.valueChangedLive.connect(self._on_angle_live)
             self.row_angle.valueCommitted.connect(self._on_angle_commit)
             cgl.addWidget(self.row_angle)

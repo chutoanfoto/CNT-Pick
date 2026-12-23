@@ -48,7 +48,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.2.0"
+APP_VERSION_STR = "6.2.1"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {

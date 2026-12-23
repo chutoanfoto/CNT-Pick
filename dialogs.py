@@ -25,7 +25,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, QThread, Signal
+from PySide6.QtCore import QSize, Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -2237,7 +2237,7 @@ class UpdateDialog(QDialog):
                 QTimer.singleShot(450, QApplication.instance().quit)
                 return
             QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
-            reng.open_in_explorer(os.path.dirname(path_or_err))
+            open_in_explorer(os.path.dirname(path_or_err))
         else:
             QMessageBox.information(
                 self,
@@ -2245,5 +2245,5 @@ class UpdateDialog(QDialog):
                 f"Đã tải bản mới về:\n{path_or_err}\n\n"
                 "(Khi chạy từ bản đóng gói CNT Pick.exe, phần mềm sẽ tự thay thế và khởi động lại hoàn toàn tự động!)",
             )
-            reng.open_in_explorer(os.path.dirname(path_or_err))
+            open_in_explorer(os.path.dirname(path_or_err))
             self.accept()
