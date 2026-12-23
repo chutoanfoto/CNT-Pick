@@ -462,6 +462,74 @@ def make_icon(name: str, color: str = "#cbd5e1", size: int = 18) -> QIcon:
         ]))
         p.drawLine(QPointF(m, s - m), QPointF(s - m, s - m))
 
+
+    elif name == "crop":
+        p.drawLine(QPointF(m + w * 0.22, m), QPointF(m + w * 0.22, s - m - w * 0.22))
+        p.drawLine(QPointF(m + w * 0.22, s - m - w * 0.22), QPointF(s - m, s - m - w * 0.22))
+        p.drawLine(QPointF(m, m + w * 0.22), QPointF(s - m - w * 0.22, m + w * 0.22))
+        p.drawLine(QPointF(s - m - w * 0.22, m + w * 0.22), QPointF(s - m - w * 0.22, s - m))
+
+    elif name == "develop":
+        # Sun/Tone sliders hybrid icon
+        for yf, xf in ((0.22, 0.65), (0.50, 0.34), (0.78, 0.58)):
+            y = m + w * yf
+            p.drawLine(QPointF(m, y), QPointF(s - m, y))
+            p.setBrush(QBrush(c))
+            p.drawEllipse(QPointF(m + w * xf, y), s * 0.08, s * 0.08)
+
+    elif name == "lock":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m + w * 0.14, cy - w * 0.04, w * 0.72, w * 0.54), s * 0.09, s * 0.09)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(m + w * 0.26, m + w * 0.04, w * 0.48, w * 0.52), 0, 180 * 16)
+        p.drawLine(QPointF(m + w * 0.26, m + w * 0.30), QPointF(m + w * 0.26, cy - w * 0.04))
+        p.drawLine(QPointF(s - m - w * 0.26, m + w * 0.30), QPointF(s - m - w * 0.26, cy - w * 0.04))
+
+    elif name == "unlock":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m + w * 0.14, cy - w * 0.04, w * 0.72, w * 0.54), s * 0.09, s * 0.09)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(m + w * 0.26, m + w * 0.04, w * 0.48, w * 0.52), 25 * 16, 155 * 16)
+        p.drawLine(QPointF(m + w * 0.26, m + w * 0.30), QPointF(m + w * 0.26, cy - w * 0.04))
+
+    elif name == "copy":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m + w * 0.26, m + w * 0.26, w * 0.68, w * 0.68), s * 0.09, s * 0.09)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(m + w * 0.18, m + w * 0.74), QPointF(m + w * 0.06, m + w * 0.74))
+        p.drawLine(QPointF(m + w * 0.06, m + w * 0.74), QPointF(m + w * 0.06, m + w * 0.06))
+        p.drawLine(QPointF(m + w * 0.06, m + w * 0.06), QPointF(m + w * 0.74, m + w * 0.06))
+        p.drawLine(QPointF(m + w * 0.74, m + w * 0.06), QPointF(m + w * 0.74, m + w * 0.18))
+
+    elif name == "paste":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m + w * 0.12, m + w * 0.16, w * 0.76, w * 0.80), s * 0.09, s * 0.09)
+        p.setBrush(QBrush(c))
+        p.drawRoundedRect(QRectF(cx - w * 0.18, m + w * 0.04, w * 0.36, w * 0.18), s * 0.05, s * 0.05)
+
+    elif name == "compare_ba":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m, m + w * 0.10, w, w * 0.80), s * 0.09, s * 0.09)
+        p.drawLine(QPointF(cx, m + w * 0.02), QPointF(cx, s - m - w * 0.02))
+
+    elif name == "auto_level":
+        p.drawLine(QPointF(m, cy), QPointF(s - m, cy))
+        p.setBrush(QBrush(fill_med))
+        p.drawEllipse(QPointF(cx, cy), w * 0.18, w * 0.18)
+
+    elif name == "save_fast":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m + w * 0.06, m + w * 0.06, w * 0.88, w * 0.88), s * 0.10, s * 0.10)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(m + w * 0.24, m + w * 0.08, w * 0.44, w * 0.28))
+        p.drawRect(QRectF(m + w * 0.22, m + w * 0.54, w * 0.56, w * 0.38))
+
+    elif name == "monitor":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m, m + w * 0.08, w, w * 0.64), s * 0.09, s * 0.09)
+        p.drawLine(QPointF(cx, m + w * 0.72), QPointF(cx, s - m - w * 0.08))
+        p.drawLine(QPointF(cx - w * 0.24, s - m - w * 0.08), QPointF(cx + w * 0.24, s - m - w * 0.08))
+
     p.end()
     ic = QIcon(pm)
     _ICON_CACHE[key] = ic

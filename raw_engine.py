@@ -48,7 +48,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.1.1"
+APP_VERSION_STR = "6.2.0"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {
@@ -107,6 +107,11 @@ class PhotoItem:
     face_count: int = 0
     ai_decision_keep: Optional[bool] = None
     ai_reason_vi: str = ""
+    dev_params: Optional[Any] = None  # quick_develop.DevelopParams (non-destructive Tone/Presence/Crop)
+
+    @property
+    def has_develop_edits(self) -> bool:
+        return bool(self.dev_params is not None and not self.dev_params.is_identity())
 
     @property
     def display_name(self) -> str:
@@ -195,6 +200,7 @@ class ConfigManager:
         "editor_path": "",
         "photoshop_path": "",
         "auto_check_update": True,
+        "minimize_to_tray": False,
         "update_url": DEFAULT_UPDATE_URL,
         "studio_name": "CHU TOÀN",
         "recent_folders": [],
@@ -410,13 +416,29 @@ def inspect_photo_details(item: PhotoItem) -> Dict[str, str]:
 # Adobe XMP Sidecar Read / Write (Rating, Tag, 5 Color Labels)
 # ---------------------------------------------------------------------------
 
+def read_xmp_develop(primary_path: str) -> Optional[Any]:
+    xmp_path = os.path.splitext(primary_path)[0] + ".xmp"
+    if not os.path.isfile(xmp_path):
+        return None
+    try:
+        with open(xmp_path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read(32768)
+        if "crs:" not in txt:
+            return None
+        import quick_develop as qdev
+        dp = qdev.DevelopParams.from_xmp_text(txt)
+        return None if dp.is_identity() else dp
+    except Exception:
+        return None
+
+
 def read_xmp_metadata(primary_path: str) -> Tuple[int, bool, str]:
     xmp_path = os.path.splitext(primary_path)[0] + ".xmp"
     if not os.path.isfile(xmp_path):
         return 0, False, ""
     try:
         with open(xmp_path, "r", encoding="utf-8", errors="ignore") as f:
-            txt = f.read(16384)
+            txt = f.read(32768)
         rating = 0
         tagged = False
         color = ""
@@ -446,22 +468,36 @@ def write_xmp_metadata(item: PhotoItem, always_for_jpg: bool = False) -> Optiona
     label_xmp = COLOR_LABELS[item.color_label][1] if item.color_label in COLOR_LABELS else ""
     label_attr = f'\n   xmp:Label="{xml_escape(label_xmp)}"' if label_xmp else ""
 
+    crs_lines: List[str] = []
+    if item.dev_params is not None and not item.dev_params.is_identity():
+        crs_lines = item.dev_params.to_xmp_crs_lines()
+    crs_ns = '   xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"' if crs_lines else ""
+
     lines = [
         '<?xpacket begin="﻿" id="W5M0MpCehiHzreSzNTczkc9d"?>',
-        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="CNT Pick v2.0">',
+        f'<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="CNT Pick v{APP_VERSION_STR}">',
         ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">',
         '  <rdf:Description rdf:about=""',
         '   xmlns:xmp="http://ns.adobe.com/xap/1.0/"',
         '   xmlns:xmpDM="http://ns.adobe.com/xap/1.0/DynamicMedia/"',
         '   xmlns:cntpick="http://chutoanfoto.local/cntpick/2.0/"',
-        f'   xmp:Rating="{rating_val}"{label_attr}',
-        f'   xmpDM:good="{tagged_str}"',
-        f'   cntpick:Tagged="{tagged_str}"/>',
+    ]
+    if crs_ns:
+        lines.append(crs_ns)
+    lines.append(f'   xmp:Rating="{rating_val}"{label_attr}')
+    lines.append(f'   xmpDM:good="{tagged_str}"')
+    if crs_lines:
+        lines.append(f'   cntpick:Tagged="{tagged_str}"')
+        for idx_c, cln in enumerate(crs_lines):
+            lines.append(cln + ("/>" if idx_c == len(crs_lines) - 1 else ""))
+    else:
+        lines.append(f'   cntpick:Tagged="{tagged_str}"/>')
+    lines.extend([
         ' </rdf:RDF>',
         '</x:xmpmeta>',
         '<?xpacket end="w"?>',
         '',
-    ]
+    ])
     try:
         with open(xmp_path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -509,6 +545,7 @@ def scan_folder_photos(folder: str, file_view_mode: str = "paired") -> List[Phot
 
     def _make_item(primary: str, rp: str, jp: str) -> PhotoItem:
         rating, tagged, color = read_xmp_metadata(primary)
+        dev_p = read_xmp_develop(primary)
         sz_mb, ts, dt_str = 0.0, 0.0, ""
         try:
             st = os.stat(primary)
@@ -530,6 +567,7 @@ def scan_folder_photos(folder: str, file_view_mode: str = "paired") -> List[Phot
             capture_ts=ts,
             capture_str=dt_str,
             file_size_mb=round(sz_mb, 2),
+            dev_params=dev_p,
         )
 
     if file_view_mode == "paired":
@@ -1397,7 +1435,8 @@ def export_single_sharp_jpg(
     os.makedirs(out_dir, exist_ok=True)
     out_path = os.path.join(out_dir, f"{item.stem}.jpg")
     try:
-        if use_paired_jpg_if_exists and item.jpg_path and os.path.isfile(item.jpg_path) and max_long_edge == 0:
+        has_dev = item.has_develop_edits
+        if (not has_dev) and use_paired_jpg_if_exists and item.jpg_path and os.path.isfile(item.jpg_path) and max_long_edge == 0:
             shutil.copy2(item.jpg_path, out_path)
             sz_mb = os.path.getsize(out_path) / (1024.0 * 1024.0)
             return out_path, True, f"Copy JPG gốc ({sz_mb:.1f} MB)"
@@ -1410,6 +1449,10 @@ def export_single_sharp_jpg(
             prefer_paired_jpg=use_paired_jpg_if_exists,
             color_mode=color_mode,
         )
+        if has_dev:
+            import quick_develop as qdev
+            rgb = qdev.apply_develop_rgb(rgb, item.dev_params, apply_crop=True, fast_preview=False)
+            h, w = rgb.shape[:2]
         pil_im = Image.fromarray(rgb)
         if max_long_edge > 0 and max(w, h) > max_long_edge:
             sc = max_long_edge / float(max(w, h))

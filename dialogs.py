@@ -1449,7 +1449,7 @@ class SettingsDialog(QDialog):
             ("palette",  "Giao diện",             "#38bdf8", 0),
             ("sliders",  "Chọn ảnh & RAW nét",    "#facc15", 1),
             ("edit_app", "Ứng dụng chỉnh sửa",    "#a78bfa", 2),
-            ("ai_chip",  "AI Local & Bộ nhớ",     "#4ade80", 3),
+            ("ai_chip",  "Hệ thống, AI & Xem ảnh","#4ade80", 3),
             ("info",     "Giới thiệu & bản quyền", "#94a3b8", 4),
         ]
         for ic_nm, label, ic_col, idx in tabs:
@@ -1684,7 +1684,7 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        t = QLabel("AI Local & Bộ nhớ")
+        t = QLabel("Hệ thống, AI Local & Trình xem ảnh mặc định")
         t.setStyleSheet("font-size: 16px; font-weight: 800;")
         lay.addWidget(t)
 
@@ -1735,6 +1735,49 @@ class SettingsDialog(QDialog):
         r_uurl.addWidget(self.txt_update_url, 1)
         ul.addLayout(r_uurl)
         lay.addWidget(c_upd)
+
+        import quick_develop as qdev
+        c_win = QFrame()
+        c_win.setObjectName("PanelCard")
+        wl = QVBoxLayout(c_win)
+        wl.setContentsMargins(14, 11, 14, 11)
+        wl.setSpacing(7)
+
+        r_wh = QHBoxLayout()
+        is_reg = qdev.is_registered_windows_viewer()
+        self.lbl_win_viewer = QLabel(
+            "✓ Đã đăng ký trình xem ảnh Windows (JPG / PNG / RAW + menu chuột phải)"
+            if is_reg else
+            "Trình xem ảnh mặc định Windows (Thay Windows Photos / FastStone)"
+        )
+        self.lbl_win_viewer.setStyleSheet(
+            f"font-weight: 700; font-size: 11.5px; color: {'#4ade80' if is_reg else '#e2e8f0'}; border: none; background: transparent;"
+        )
+        r_wh.addWidget(self.lbl_win_viewer, 1)
+        wl.addLayout(r_wh)
+
+        self.chk_min_tray = QCheckBox("Thu nhỏ xuống khay hệ thống khi bấm X (nháy đúp ảnh ngoài Windows mở tức thì < 0.1s)")
+        self.chk_min_tray.setChecked(bool(self.cfg.get("minimize_to_tray", False)))
+        wl.addWidget(self.chk_min_tray)
+
+        r_wb = QHBoxLayout()
+        b_reg_win = QPushButton(" Đặt làm trình xem ảnh mặc định")
+        b_reg_win.setIcon(make_icon("monitor", "#ffffff", 14))
+        b_reg_win.setObjectName("AccentBtn")
+        b_reg_win.clicked.connect(self._register_win_viewer)
+
+        b_open_def = QPushButton("Mở Default Apps")
+        b_open_def.clicked.connect(qdev.open_windows_default_apps_settings)
+
+        b_unreg = QPushButton("Gỡ đăng ký")
+        b_unreg.clicked.connect(self._unregister_win_viewer)
+
+        r_wb.addWidget(b_reg_win)
+        r_wb.addWidget(b_open_def)
+        r_wb.addWidget(b_unreg)
+        r_wb.addStretch()
+        wl.addLayout(r_wb)
+        lay.addWidget(c_win)
 
         r_clr = QHBoxLayout()
         b_clr = QPushButton("Xoá cache thumbnail & RAM RAW")
@@ -1794,6 +1837,29 @@ class SettingsDialog(QDialog):
         self.cfg["accent"] = hex_c
         self.main_win.apply_theme(self.cfg.get("theme", "obsidian"), hex_c)
 
+    def _register_win_viewer(self):
+        import quick_develop as qdev
+        ok, msg = qdev.register_windows_image_viewer()
+        if ok:
+            self.chk_min_tray.setChecked(True)
+            self.cfg["minimize_to_tray"] = True
+            self.lbl_win_viewer.setText("✓ Đã đăng ký trình xem ảnh Windows (JPG / PNG / RAW + menu chuột phải)")
+            self.lbl_win_viewer.setStyleSheet("font-weight: 700; font-size: 11.5px; color: #4ade80; border: none; background: transparent;")
+            QMessageBox.information(self, "Đăng ký trình xem ảnh thành công", msg)
+            qdev.open_windows_default_apps_settings()
+        else:
+            QMessageBox.warning(self, "Không thể đăng ký", msg)
+
+    def _unregister_win_viewer(self):
+        import quick_develop as qdev
+        ok, msg = qdev.unregister_windows_image_viewer()
+        if ok:
+            self.lbl_win_viewer.setText("Trình xem ảnh mặc định Windows (Thay Windows Photos / FastStone)")
+            self.lbl_win_viewer.setStyleSheet("font-weight: 700; font-size: 11.5px; color: #e2e8f0; border: none; background: transparent;")
+            QMessageBox.information(self, "Đã gỡ đăng ký", msg)
+        else:
+            QMessageBox.warning(self, "Lỗi", msg)
+
     def _open_update_from_settings(self):
         self.cfg["update_url"] = self.txt_update_url.text().strip() or reng.DEFAULT_UPDATE_URL
         self.cfg["auto_check_update"] = self.chk_auto_upd.isChecked()
@@ -1819,6 +1885,7 @@ class SettingsDialog(QDialog):
         self.cfg["photoshop_path"] = self.txt_ps.text().strip()
         self.cfg["auto_check_update"] = self.chk_auto_upd.isChecked()
         self.cfg["update_url"] = self.txt_update_url.text().strip() or reng.DEFAULT_UPDATE_URL
+        self.cfg["minimize_to_tray"] = self.chk_min_tray.isChecked()
 
         self.main_win.apply_updated_settings(self.cfg)
         self.accept()
@@ -1848,6 +1915,11 @@ class ShortcutsDialog(QDialog):
             ("Lăn chuột trong Loupe", "Phóng to, thu nhỏ quanh vị trí con trỏ"),
             ("M", "Trong Loupe: đổi nhanh Màu máy (RAW Nét) ↔ Preview máy gốc"),
             ("K", "Bật / tắt Focus Peaking (báo nét xanh trên vùng nét căng)"),
+            ("D", "Trong Loupe: Bật / tắt bảng Chỉnh ánh sáng nhanh (Tone & Presence kiểu Lightroom)"),
+            ("R", "Trong Loupe: Bật / tắt công cụ Crop & Xoay thẳng ảnh (Enter áp dụng, X đổi ngang/đứng)"),
+            ("\\", "Trong Loupe: Xem so sánh ảnh gốc trước khi chỉnh ánh sáng / Crop"),
+            ("Ctrl + Shift + C / V", "Copy / Dán thông số chỉnh sáng nhanh sang ảnh khác (hoặc nhiều ảnh cùng lúc)"),
+            ("Ctrl + Q", "Thoát hoàn toàn ứng dụng (khi bật chạy nền khay hệ thống)"),
             ("T", "Tag / bỏ tag ảnh"),
             ("1 ... 5 , 0", "Chấm 1–5 sao, xóa sao"),
             ("6  7  8  9  P", "Nhãn màu: Đỏ (6), Vàng (7), Xanh lá (8), Xanh dương (9), Tím (P)"),
@@ -2154,7 +2226,15 @@ class UpdateDialog(QDialog):
             ok_swap, msg_swap = reng.launch_windows_exe_self_update(path_or_err)
             if ok_swap:
                 self.lbl_state.setText("✓ Đang tự thay thế bản mới và khởi động lại...")
-                QTimer.singleShot(300, QApplication.instance().quit)
+                self.btn_apply.setEnabled(False)
+                self.btn_recheck.setEnabled(False)
+                self.accept()
+                if self.main_win is not None:
+                    if hasattr(self.main_win, "force_quit_app"):
+                        QTimer.singleShot(150, self.main_win.force_quit_app)
+                    else:
+                        QTimer.singleShot(150, self.main_win.close)
+                QTimer.singleShot(450, QApplication.instance().quit)
                 return
             QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
             reng.open_in_explorer(os.path.dirname(path_or_err))

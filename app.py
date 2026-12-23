@@ -53,8 +53,10 @@ from PySide6.QtGui import (
     QPixmap,
     QShortcut,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QSystemTrayIcon,
     QApplication,
     QButtonGroup,
     QComboBox,
@@ -85,6 +87,7 @@ from PySide6.QtWidgets import (
 import ai_cull_workspace as acw
 import ai_culling as aic
 import dialogs as dlgs
+import quick_develop as qdev
 import raw_engine as reng
 from ui_icons import ensure_qss_control_icons, make_icon
 
@@ -901,6 +904,16 @@ class StudioPhotoCardDelegate(QStyledItemDelegate):
             p.setBrush(QBrush(col_c))
             p.drawEllipse(QRectF(rect.right() - 21, rect.top() + 10, 11, 11))
 
+        if it.has_develop_edits:
+            ex_x = rect.right() - (42 if it.color_label in reng.COLOR_LABELS else 26)
+            ed_r = QRectF(ex_x, rect.top() + 8, 17, 15)
+            p.setPen(QPen(QColor(250, 204, 21, 160), 1.0))
+            p.setBrush(QBrush(QColor(12, 16, 24, 200)))
+            p.drawRoundedRect(ed_r, 3.5, 3.5)
+            p.setPen(QColor("#fde047"))
+            p.setFont(ui_font(8.0, QFont.Weight.Bold))
+            p.drawText(ed_r, Qt.AlignmentFlag.AlignCenter, "±")
+
         # Footer Row 1: Tabular Filename + Translucent Glass Format Pill
         fy1 = rect.bottom() - 42
         badge = it.badge_type
@@ -979,6 +992,7 @@ class LoupeCanvas(QWidget):
     need_full_res = Signal()
     request_step = Signal(int)
     sync_transform = Signal(float, float, float)
+    cropBoxChanged = Signal(bool)  # True when committed (mouse release), False while dragging
 
     def __init__(self, main_win: "MainWindow", sync_peer: bool = False, parent=None):
         super().__init__(parent)
@@ -987,8 +1001,9 @@ class LoupeCanvas(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-        self._qimg = QImage()
-        self._pm = QPixmap()
+        self._qimg = QImage()          # Original decoded RGB QImage (unedited source)
+        self._raw_rgb: Optional[np.ndarray] = None  # Cached RGB uint8 numpy array for fast Tone/Crop preview
+        self._pm = QPixmap()           # Display pixmap (edited or original depending on peek/crop mode)
         self._peak_pm = QPixmap()
         self._focus_peaking = False
         self._badge = ""
@@ -999,16 +1014,85 @@ class LoupeCanvas(QWidget):
         self._last_pos = QPointF()
         self._item: Optional[reng.PhotoItem] = None
 
+        # Quick Develop & Interactive Crop State
+        self._before_after_peek = False
+        self._crop_mode = False
+        self._crop_drag_handle = ""    # "", "move", "tl","tr","bl","br","t","b","l","r"
+        self._crop_drag_start_pt = QPointF()
+        self._crop_drag_start_box = (0.0, 0.0, 1.0, 1.0)
+        self._last_draw_rect = QRectF()
+
+    def _qimg_to_rgb(self, qimg: QImage) -> Optional[np.ndarray]:
+        if qimg.isNull():
+            return None
+        q_rgb = qimg.convertToFormat(QImage.Format.Format_RGB888)
+        w, h, bpl = q_rgb.width(), q_rgb.height(), q_rgb.bytesPerLine()
+        return np.frombuffer(q_rgb.bits(), dtype=np.uint8).reshape((h, bpl))[:, :w * 3].reshape((h, w, 3)).copy()
+
+    def get_source_rgb(self) -> Optional[np.ndarray]:
+        return self._raw_rgb
+
     def set_photo(self, item: Optional[reng.PhotoItem], qimg: QImage, badge: str = "", upgrading: bool = False, reset_view: bool = False):
         self._item = item
         self._qimg = qimg
-        self._pm = QPixmap.fromImage(qimg) if not qimg.isNull() else QPixmap()
+        self._raw_rgb = self._qimg_to_rgb(qimg)
         self._peak_pm = QPixmap()
         self._badge = badge
         self._upgrading = upgrading
         if reset_view:
             self._zoom = 1.0
             self._pan = QPointF(0.0, 0.0)
+        self.rebuild_display_pixmap(fast_preview=False)
+
+    def set_before_after_peek(self, on: bool):
+        self._before_after_peek = bool(on)
+        self.rebuild_display_pixmap(fast_preview=False)
+
+    def set_crop_mode(self, on: bool):
+        self._crop_mode = bool(on)
+        self._crop_drag_handle = ""
+        if self._crop_mode:
+            self._zoom = 1.0
+            self._pan = QPointF(0.0, 0.0)
+        self.rebuild_display_pixmap(fast_preview=False)
+
+    def is_crop_mode(self) -> bool:
+        return self._crop_mode
+
+    def rebuild_display_pixmap(self, fast_preview: bool = False):
+        self._peak_pm = QPixmap()
+        if self._qimg.isNull():
+            self._pm = QPixmap()
+            self.update()
+            return
+
+        dp: Optional[qdev.DevelopParams] = self._item.dev_params if (self._item is not None) else None
+        if self._before_after_peek or dp is None or dp.is_identity():
+            self._pm = QPixmap.fromImage(self._qimg)
+            self.update()
+            return
+
+        src = self._raw_rgb
+        if src is None:
+            self._pm = QPixmap.fromImage(self._qimg)
+            self.update()
+            return
+
+        # For smooth 60fps dragging on huge 42MP full-res RAWs, process on a capped 1920px proxy while dragging!
+        work = src
+        if fast_preview and max(src.shape[0], src.shape[1]) > 1800:
+            sc = 1800.0 / float(max(src.shape[0], src.shape[1]))
+            work = cv2.resize(src, (max(1, int(src.shape[1] * sc)), max(1, int(src.shape[0] * sc))), interpolation=cv2.INTER_AREA)
+
+        if self._crop_mode:
+            # In Crop mode: apply Tone/Presence + Angle rotation, but keep FULL frame so user sees crop overlay!
+            out = qdev.apply_tone_and_presence_rgb(work, dp, fast_preview=fast_preview)
+            if abs(dp.crop_angle) >= 0.01:
+                out = qdev.rotate_rgb_center(out, dp.crop_angle, fast_preview=fast_preview)
+        else:
+            out = qdev.apply_develop_rgb(work, dp, apply_crop=True, fast_preview=fast_preview)
+
+        self._pm = rgb_to_qpixmap(out)
         self.update()
 
     def set_focus_peaking(self, on: bool):
@@ -1024,7 +1108,7 @@ class LoupeCanvas(QWidget):
         self.update()
 
     def toggle_1to1(self, anchor: Optional[QPointF] = None):
-        if self._pm.isNull():
+        if self._pm.isNull() or self._crop_mode:
             return
         if self._zoom > 1.05:
             self._zoom = 1.0
@@ -1046,17 +1130,18 @@ class LoupeCanvas(QWidget):
     def _fit_scale(self) -> float:
         if self._pm.isNull():
             return 1.0
-        bw = max(1.0, self.width() - 24.0)
-        bh = max(1.0, self.height() - 24.0)
+        margin = 44.0 if self._crop_mode else 24.0
+        bw = max(1.0, self.width() - margin)
+        bh = max(1.0, self.height() - margin)
         return min(bw / float(self._pm.width()), bh / float(self._pm.height()))
 
     def _disp_pm(self) -> QPixmap:
-        if not self._focus_peaking or self._qimg.isNull():
+        if not self._focus_peaking or self._pm.isNull():
             return self._pm
         if not self._peak_pm.isNull():
             return self._peak_pm
         try:
-            q_rgb = self._qimg.convertToFormat(QImage.Format.Format_RGB888)
+            q_rgb = self._pm.toImage().convertToFormat(QImage.Format.Format_RGB888)
             w, h, bpl = q_rgb.width(), q_rgb.height(), q_rgb.bytesPerLine()
             arr = np.frombuffer(q_rgb.bits(), dtype=np.uint8).reshape((h, bpl))[:, :w * 3].reshape((h, w, 3))
             self._peak_pm = rgb_to_qpixmap(reng.render_focus_peaking(arr))
@@ -1076,6 +1161,112 @@ class LoupeCanvas(QWidget):
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
         return tw
 
+    def _get_crop_pixel_rect(self) -> QRectF:
+        dr = self._last_draw_rect
+        if dr.isEmpty() or self._item is None or self._item.dev_params is None:
+            return dr
+        dp = self._item.dev_params
+        return QRectF(
+            dr.left() + dp.crop_left * dr.width(),
+            dr.top() + dp.crop_top * dr.height(),
+            (dp.crop_right - dp.crop_left) * dr.width(),
+            (dp.crop_bottom - dp.crop_top) * dr.height(),
+        )
+
+    def _hit_test_crop(self, pt: QPointF) -> str:
+        cr = self._get_crop_pixel_rect()
+        if cr.isEmpty():
+            return ""
+        tol = 13.0
+        on_l = abs(pt.x() - cr.left()) <= tol
+        on_r = abs(pt.x() - cr.right()) <= tol
+        on_t = abs(pt.y() - cr.top()) <= tol
+        on_b = abs(pt.y() - cr.bottom()) <= tol
+        in_x = (cr.left() - tol <= pt.x() <= cr.right() + tol)
+        in_y = (cr.top() - tol <= pt.y() <= cr.bottom() + tol)
+
+        if on_t and on_l:
+            return "tl"
+        if on_t and on_r:
+            return "tr"
+        if on_b and on_l:
+            return "bl"
+        if on_b and on_r:
+            return "br"
+        if on_t and in_x:
+            return "t"
+        if on_b and in_x:
+            return "b"
+        if on_l and in_y:
+            return "l"
+        if on_r and in_y:
+            return "r"
+        if cr.contains(pt):
+            return "move"
+        return ""
+
+    def _target_aspect_ratio_px(self) -> Optional[float]:
+        """Returns locked width/height pixel aspect ratio, or None if unlocked / Free."""
+        if self._item is None or self._item.dev_params is None or self._pm.isNull():
+            return None
+        dp = self._item.dev_params
+        if not dp.crop_locked or dp.crop_aspect == "free":
+            return None
+        if dp.crop_aspect == "original":
+            return float(self._pm.width()) / max(1.0, float(self._pm.height()))
+        for k, _, val in qdev.ASPECT_PRESETS:
+            if k == dp.crop_aspect and val is not None:
+                return float(val)
+        return None
+
+    def _draw_crop_overlay(self, p: QPainter):
+        dr = self._last_draw_rect
+        cr = self._get_crop_pixel_rect()
+        if dr.isEmpty() or cr.isEmpty():
+            return
+
+        # Darken area outside crop rectangle
+        outer_path = QPainterPath()
+        outer_path.addRect(dr)
+        inner_path = QPainterPath()
+        inner_path.addRect(cr)
+        mask_path = outer_path.subtracted(inner_path)
+        p.fillPath(mask_path, QColor(0, 0, 0, 168))
+
+        # Rule-of-thirds overlay grid
+        dp = self._item.dev_params if self._item else None
+        ov_mode = dp.crop_overlay if dp else "always"
+        show_grid = (ov_mode == "always") or (ov_mode == "auto" and bool(self._crop_drag_handle))
+        if show_grid:
+            p.setPen(QPen(QColor(255, 255, 255, 115), 1.0))
+            for frac in (1.0 / 3.0, 2.0 / 3.0):
+                gx = cr.left() + cr.width() * frac
+                gy = cr.top() + cr.height() * frac
+                p.drawLine(QPointF(gx, cr.top()), QPointF(gx, cr.bottom()))
+                p.drawLine(QPointF(cr.left(), gy), QPointF(cr.right(), gy))
+
+        # Crisp white crop border
+        p.setPen(QPen(QColor("#ffffff"), 1.6))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(cr)
+
+        # Lightroom-style thick corner & mid-edge L-brackets
+        p.setPen(QPen(QColor("#ffffff"), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        arm = min(18.0, cr.width() * 0.18, cr.height() * 0.18)
+        l, t, r, b = cr.left(), cr.top(), cr.right(), cr.bottom()
+        # 4 Corners
+        p.drawLine(QPointF(l, t), QPointF(l + arm, t)); p.drawLine(QPointF(l, t), QPointF(l, t + arm))
+        p.drawLine(QPointF(r, t), QPointF(r - arm, t)); p.drawLine(QPointF(r, t), QPointF(r, t + arm))
+        p.drawLine(QPointF(l, b), QPointF(l + arm, b)); p.drawLine(QPointF(l, b), QPointF(l, b - arm))
+        p.drawLine(QPointF(r, b), QPointF(r - arm, b)); p.drawLine(QPointF(r, b), QPointF(r, b - arm))
+        # 4 Edge midpoint bars
+        mx, my = (l + r) * 0.5, (t + b) * 0.5
+        eb = min(14.0, cr.width() * 0.12, cr.height() * 0.12)
+        p.drawLine(QPointF(mx - eb, t), QPointF(mx + eb, t))
+        p.drawLine(QPointF(mx - eb, b), QPointF(mx + eb, b))
+        p.drawLine(QPointF(l, my - eb), QPointF(l, my + eb))
+        p.drawLine(QPointF(r, my - eb), QPointF(r, my + eb))
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -1089,11 +1280,15 @@ class LoupeCanvas(QWidget):
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Đang giải mã RAW siêu nét...")
             return
 
-        sc = self._fit_scale() * self._zoom
+        sc = self._fit_scale() * (1.0 if self._crop_mode else self._zoom)
         dw, dh = pm.width() * sc, pm.height() * sc
-        cx = self.width() * 0.5 + self._pan.x()
-        cy = self.height() * 0.5 + self._pan.y()
-        p.drawPixmap(QRectF(cx - dw * 0.5, cy - dh * 0.5, dw, dh), pm, QRectF(pm.rect()))
+        cx = self.width() * 0.5 + (0.0 if self._crop_mode else self._pan.x())
+        cy = self.height() * 0.5 + (0.0 if self._crop_mode else self._pan.y())
+        self._last_draw_rect = QRectF(cx - dw * 0.5, cy - dh * 0.5, dw, dh)
+        p.drawPixmap(self._last_draw_rect, pm, QRectF(pm.rect()))
+
+        if self._crop_mode:
+            self._draw_crop_overlay(p)
 
         bx, by = 14.0, 14.0
         if self._badge:
@@ -1101,6 +1296,12 @@ class LoupeCanvas(QWidget):
             bx += self._draw_pill(p, bx, by, self._badge, QColor(6, 78, 59, 228) if is_sharp else QColor(24, 32, 46, 228), QColor("#a7f3d0" if is_sharp else "#e2e8f0")) + 6
         if self._upgrading:
             bx += self._draw_pill(p, bx, by, "Đang nâng nét RAW...", QColor(120, 53, 15, 228), QColor("#fde68a")) + 6
+        if self._before_after_peek:
+            bx += self._draw_pill(p, bx, by, "ẢNH GỐC (TRƯỚC CHỈNH)", QColor(180, 83, 9, 235), QColor("#fef3c7"), use_mono=False) + 6
+        if self._crop_mode:
+            bx += self._draw_pill(p, bx, by, "CROP & XOAY (Enter áp dụng · X đổi chiều)", QColor(30, 64, 175, 232), QColor("#dbeafe"), use_mono=False) + 6
+        elif self._item is not None and self._item.has_develop_edits:
+            bx += self._draw_pill(p, bx, by, "± ĐÃ CHỈNH NHANH", QColor(120, 53, 15, 220), QColor("#fde047"), use_mono=False) + 6
         if self._focus_peaking:
             self._draw_pill(p, bx, by, "FOCUS PEAKING (K)", QColor(20, 83, 45, 232), QColor("#86efac"))
 
@@ -1125,10 +1326,21 @@ class LoupeCanvas(QWidget):
 
     def mousePressEvent(self, event):
         self.setFocus()
+        if self._crop_mode and event.button() == Qt.MouseButton.LeftButton and self._item is not None:
+            if self._item.dev_params is None:
+                self._item.dev_params = qdev.DevelopParams()
+            h_hit = self._hit_test_crop(event.position())
+            if h_hit:
+                self._crop_drag_handle = h_hit
+                self._crop_drag_start_pt = event.position()
+                dp = self._item.dev_params
+                self._crop_drag_start_box = (dp.crop_left, dp.crop_top, dp.crop_right, dp.crop_bottom)
+                self.update()
+                return
         if event.button() == Qt.MouseButton.MiddleButton:
             self.toggle_1to1(event.position())
             return
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and not self._crop_mode:
             if self._zoom > 1.03:
                 self._panning = True
                 self._last_pos = event.position()
@@ -1137,7 +1349,121 @@ class LoupeCanvas(QWidget):
                 self.toggle_1to1(event.position())
         super().mousePressEvent(event)
 
+    def _apply_crop_drag(self, pos: QPointF):
+        dr = self._last_draw_rect
+        if dr.width() < 20 or dr.height() < 20 or self._item is None or self._item.dev_params is None:
+            return
+        dp = self._item.dev_params
+        dx = (pos.x() - self._crop_drag_start_pt.x()) / dr.width()
+        dy = (pos.y() - self._crop_drag_start_pt.y()) / dr.height()
+        l0, t0, r0, b0 = self._crop_drag_start_box
+
+        # Bounds allowed (inscribed bounds when Constrain to Image is active and rotated)
+        if dp.crop_constrain and abs(dp.crop_angle) >= 0.01 and not self._pm.isNull():
+            bl, bt, br, bb = qdev.compute_inscribed_box_norm(self._pm.width(), self._pm.height(), dp.crop_angle)
+        else:
+            bl, bt, br, bb = 0.0, 0.0, 1.0, 1.0
+
+        min_s = 0.06
+        h_id = self._crop_drag_handle
+        if h_id == "move":
+            w0, h0 = r0 - l0, b0 - t0
+            nl = max(bl, min(br - w0, l0 + dx))
+            nt = max(bt, min(bb - h0, t0 + dy))
+            dp.crop_left, dp.crop_top, dp.crop_right, dp.crop_bottom = nl, nt, nl + w0, nt + h0
+            self.cropBoxChanged.emit(False)
+            self.update()
+            return
+
+        nl, nt, nr, nb = l0, t0, r0, b0
+        if "l" in h_id:
+            nl = max(bl, min(r0 - min_s, l0 + dx))
+        if "r" in h_id:
+            nr = max(l0 + min_s, min(br, r0 + dx))
+        if "t" in h_id:
+            nt = max(bt, min(b0 - min_s, t0 + dy))
+        if "b" in h_id:
+            nb = max(t0 + min_s, min(bb, b0 + dy))
+
+        # Enforce locked aspect ratio cleanly in image pixel aspect space
+        target_ar = self._target_aspect_ratio_px()
+        if target_ar is not None and not self._pm.isNull():
+            img_ar = float(self._pm.width()) / max(1.0, float(self._pm.height()))
+            # Normalized ratio: (w_norm * img_ar) / h_norm == target_ar  =>  w_norm / h_norm == target_ar / img_ar
+            k_norm = target_ar / max(1e-4, img_ar)
+
+            if h_id in ("t", "b"):
+                ch = nb - nt
+                cw = ch * k_norm
+                cx = 0.5 * (l0 + r0)
+                if cw > (br - bl):
+                    cw = br - bl
+                    ch = cw / k_norm
+                    if h_id == "t":
+                        nt = b0 - ch
+                    else:
+                        nb = t0 + ch
+                nl = max(bl, min(br - cw, cx - cw * 0.5))
+                nr = nl + cw
+            elif h_id in ("l", "r"):
+                cw = nr - nl
+                ch = cw / k_norm
+                cy = 0.5 * (t0 + b0)
+                if ch > (bb - bt):
+                    ch = bb - bt
+                    cw = ch * k_norm
+                    if h_id == "l":
+                        nl = r0 - cw
+                    else:
+                        nr = l0 + cw
+                nt = max(bt, min(bb - ch, cy - ch * 0.5))
+                nb = nt + ch
+            else:
+                # Corner drag: anchor opposite corner!
+                ax = r0 if "l" in h_id else l0
+                ay = b0 if "t" in h_id else t0
+                max_w = (ax - bl) if "l" in h_id else (br - ax)
+                max_h = (ay - bt) if "t" in h_id else (bb - ay)
+                cw = max(min_s, min(max_w, abs((nl if "l" in h_id else nr) - ax)))
+                ch = cw / k_norm
+                if ch > max_h:
+                    ch = max_h
+                    cw = ch * k_norm
+                if ch < min_s:
+                    ch = min_s
+                    cw = min(max_w, ch * k_norm)
+                nl = (ax - cw) if "l" in h_id else ax
+                nr = ax if "l" in h_id else (ax + cw)
+                nt = (ay - ch) if "t" in h_id else ay
+                nb = ay if "t" in h_id else (ay + ch)
+
+        dp.crop_left = float(np.clip(nl, 0.0, 0.96))
+        dp.crop_top = float(np.clip(nt, 0.0, 0.96))
+        dp.crop_right = float(np.clip(nr, dp.crop_left + 0.04, 1.0))
+        dp.crop_bottom = float(np.clip(nb, dp.crop_top + 0.04, 1.0))
+        self.cropBoxChanged.emit(False)
+        self.update()
+
     def mouseMoveEvent(self, event):
+        if self._crop_mode:
+            if self._crop_drag_handle:
+                self._apply_crop_drag(event.position())
+                return
+            hit = self._hit_test_crop(event.position())
+            cur_map = {
+                "tl": Qt.CursorShape.SizeFDiagCursor,
+                "br": Qt.CursorShape.SizeFDiagCursor,
+                "tr": Qt.CursorShape.SizeBDiagCursor,
+                "bl": Qt.CursorShape.SizeBDiagCursor,
+                "t":  Qt.CursorShape.SizeVerCursor,
+                "b":  Qt.CursorShape.SizeVerCursor,
+                "l":  Qt.CursorShape.SizeHorCursor,
+                "r":  Qt.CursorShape.SizeHorCursor,
+                "move": Qt.CursorShape.SizeAllCursor,
+            }
+            self.setCursor(cur_map.get(hit, Qt.CursorShape.ArrowCursor))
+            return
+
         if self._panning:
             self._pan += event.position() - self._last_pos
             self._last_pos = event.position()
@@ -1150,12 +1476,17 @@ class LoupeCanvas(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._crop_mode and self._crop_drag_handle:
+            self._crop_drag_handle = ""
+            self.cropBoxChanged.emit(True)
+            self.update()
+            return
         self._panning = False
         self.setCursor(Qt.CursorShape.ArrowCursor)
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
-        if self._pm.isNull():
+        if self._pm.isNull() or self._crop_mode:
             return
         if self.main_win.settings.get("wheel_mode", "zoom") == "navigate" and not self.sync_peer:
             self.request_step.emit(-1 if event.angleDelta().y() > 0 else 1)
@@ -1204,6 +1535,15 @@ class MainWindow(QMainWindow):
         self._update_check_worker: Optional[dlgs.UpdateCheckThread] = None
         self._compare_indices: List[int] = []
         self._compare_canvases: List[LoupeCanvas] = []
+        self._develop_clipboard: Optional[qdev.DevelopParams] = None
+        self._force_quit_flag: bool = False
+        self._tray_notified_once: bool = False
+        self._tray_icon: Optional[QSystemTrayIcon] = None
+        self._ipc_server: Optional[QLocalServer] = None
+        self._dev_hq_timer = QTimer(self)
+        self._dev_hq_timer.setSingleShot(True)
+        self._dev_hq_timer.setInterval(95)
+        self._dev_hq_timer.timeout.connect(self._render_develop_hq_preview)
 
         self.raw_decoder = RawDecodeManager(max_cache=44)
         self.raw_decoder.image_ready.connect(self._on_raw_decoded)
@@ -1216,6 +1556,7 @@ class MainWindow(QMainWindow):
         self.apply_theme(self.settings.get("theme", "obsidian"), self.settings.get("accent", "#3b82f6"))
         self.refresh_ai_models_pill()
         self._refresh_sidebar_recent_and_drives()
+        self._setup_system_tray()
         self._fit_window()
 
         app_inst = QApplication.instance()
@@ -1604,7 +1945,7 @@ class MainWindow(QMainWindow):
         self.btn_info.setIcon(make_icon("info", "#cbd5e1", 14))
         self.btn_info.setCheckable(True)
         self.btn_info.setToolTip("Bật / tắt ngăn thông tin EXIF bên phải (Phím I)")
-        self.btn_info.toggled.connect(lambda ch: self.right_drawer.setVisible(ch))
+        self.btn_info.toggled.connect(self._on_info_drawer_toggled)
         fl.addWidget(self.btn_info)
 
         # ============== MAIN WORKSPACE STACK (0 = Grid/Loupe | 1 = AI Photo Studio) ==============
@@ -1774,6 +2115,20 @@ class MainWindow(QMainWindow):
         self.btn_loupe_peak.setCheckable(True)
         self.btn_loupe_peak.toggled.connect(lambda ch: self.loupe_canvas.set_focus_peaking(ch))
 
+        self.btn_loupe_dev = QPushButton(" Chỉnh sáng (D)")
+        self.btn_loupe_dev.setFixedHeight(30)
+        self.btn_loupe_dev.setIcon(make_icon("develop", "#38bdf8", 14))
+        self.btn_loupe_dev.setCheckable(True)
+        self.btn_loupe_dev.setToolTip("Mở bảng chỉnh ánh sáng nhanh kiểu Lightroom (Tone & Presence) [Phím D]")
+        self.btn_loupe_dev.clicked.connect(self.toggle_develop_panel)
+
+        self.btn_loupe_crop = QPushButton(" Crop (R)")
+        self.btn_loupe_crop.setFixedHeight(30)
+        self.btn_loupe_crop.setIcon(make_icon("crop", "#facc15", 14))
+        self.btn_loupe_crop.setCheckable(True)
+        self.btn_loupe_crop.setToolTip("Mở công cụ Crop & Xoay thẳng ảnh kiểu Lightroom [Phím R]")
+        self.btn_loupe_crop.clicked.connect(self.toggle_crop_mode)
+
         b_l_exp = QPushButton(" Xuất JPG Nét")
         b_l_exp.setFixedHeight(30)
         b_l_exp.setIcon(make_icon("export", "#090c10", 14))
@@ -1787,12 +2142,15 @@ class MainWindow(QMainWindow):
         lbl_lay.addWidget(self.btn_loupe_hq)
         lbl_lay.addWidget(self.btn_loupe_1to1)
         lbl_lay.addWidget(self.btn_loupe_peak)
+        lbl_lay.addWidget(self.btn_loupe_dev)
+        lbl_lay.addWidget(self.btn_loupe_crop)
         lbl_lay.addWidget(b_l_exp)
         lpl.addWidget(loupe_bar)
 
         self.loupe_canvas = LoupeCanvas(self, sync_peer=False)
         self.loupe_canvas.need_full_res.connect(self._request_full_res_current)
         self.loupe_canvas.request_step.connect(self.step_photo)
+        self.loupe_canvas.cropBoxChanged.connect(self._on_canvas_crop_changed)
         lpl.addWidget(self.loupe_canvas, 1)
 
         # Page 2: Synchronized Compare View
@@ -1862,12 +2220,31 @@ class MainWindow(QMainWindow):
             rdl.addWidget(b)
         rdl.addStretch()
 
+        # ---- Collapsible Right Lightroom Quick Develop Panel ----
+        self.develop_panel = qdev.QuickDevelopPanel(self)
+        self.develop_panel.setVisible(False)
+        self.develop_panel.paramsChangedLive.connect(self._on_develop_live_changed)
+        self.develop_panel.paramsCommitted.connect(self._on_develop_committed)
+        self.develop_panel.cropModeToggled.connect(self._on_develop_crop_tab_toggled)
+        self.develop_panel.autoStraightenRequested.connect(self._auto_straighten_current)
+        self.develop_panel.aspectChanged.connect(self._on_crop_aspect_changed)
+        self.develop_panel.swapOrientationRequested.connect(self._swap_crop_orientation)
+        self.develop_panel.constrainToggled.connect(self._on_crop_constrain_toggled)
+        self.develop_panel.overlayModeChanged.connect(lambda _: self.loupe_canvas.update())
+        self.develop_panel.copyRequested.connect(self.copy_develop_settings)
+        self.develop_panel.pasteRequested.connect(self.paste_develop_settings)
+        self.develop_panel.beforeAfterToggled.connect(self._on_before_after_toggled)
+        self.develop_panel.quickSaveJpgRequested.connect(self.quick_save_current_edited_jpg)
+        self.develop_panel.closePanelRequested.connect(self._close_develop_panel)
+
         self.splitter.addWidget(self.left_sidebar)
         self.splitter.addWidget(self.center_stack)
         self.splitter.addWidget(self.right_drawer)
+        self.splitter.addWidget(self.develop_panel)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 0)
+        self.splitter.setStretchFactor(3, 0)
         grid_ws_lay.addWidget(self.splitter, 1)
 
         self.ai_cull_workspace = acw.AICullWorkspace(self)
@@ -2055,12 +2432,23 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, self.open_multicam_dialog)
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, self.open_client_number_dialog)
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, self.open_export_jpg_dialog)
+        QShortcut(QKeySequence("D"), self, self._shortcut_develop_panel)
+        QShortcut(QKeySequence("R"), self, self._shortcut_crop_mode)
+        QShortcut(QKeySequence("\\"), self, self._shortcut_before_after)
+        QShortcut(QKeySequence("Ctrl+Shift+C"), self, self.copy_develop_settings)
+        QShortcut(QKeySequence("Ctrl+Shift+V"), self, self.paste_develop_settings)
+        QShortcut(QKeySequence("Ctrl+Q"), self, self.force_quit_app)
 
     def _shortcut_space_loupe(self):
         if self._is_typing_in_text_input():
             return
         if self._is_in_ai_studio():
             self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Space)
+            return
+        if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
+            # Pressing Enter/Space in Crop mode applies & exits Crop mode smoothly (keeping Loupe open!)
+            self.develop_panel.set_active_tab(0)
+            self._on_develop_committed()
             return
         self.toggle_loupe_view()
 
@@ -2071,7 +2459,29 @@ class MainWindow(QMainWindow):
         if self._is_in_ai_studio():
             self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Escape)
             return
+        if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
+            self.develop_panel.set_active_tab(0)
+            self._on_develop_committed()
+            return
         self.close_loupe_or_compare()
+
+    def _shortcut_develop_panel(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        self.toggle_develop_panel()
+
+    def _shortcut_crop_mode(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        self.toggle_crop_mode()
+
+    def _shortcut_before_after(self):
+        if self._is_typing_in_text_input() or self._is_in_ai_studio():
+            return
+        if self.center_stack.currentIndex() == 1:
+            nxt = not self.loupe_canvas._before_after_peek
+            self.develop_panel.set_before_after_checked(nxt)
+            self._on_before_after_toggled(nxt)
 
     def _shortcut_focus_peaking(self):
         if self._is_typing_in_text_input():
@@ -2105,6 +2515,9 @@ class MainWindow(QMainWindow):
             return
         if self._is_in_ai_studio():
             self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_X)
+            return
+        if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
+            self._swap_crop_orientation()
             return
         sel = [i for i in self.get_selected_indices() if self.items[i].ai_analyzed]
         if sel:
@@ -2542,6 +2955,12 @@ class MainWindow(QMainWindow):
 
     def close_loupe_or_compare(self):
         if self.center_stack.currentIndex() != 0:
+            if self.loupe_canvas.is_crop_mode():
+                self.loupe_canvas.set_crop_mode(False)
+                self.btn_loupe_crop.setChecked(False)
+            if self.develop_panel.isVisible():
+                self.develop_panel.setVisible(False)
+                self.btn_loupe_dev.setChecked(False)
             self.center_stack.setCurrentIndex(0)
             self._restore_workspace_focus()
 
@@ -2559,6 +2978,8 @@ class MainWindow(QMainWindow):
     def _load_loupe_for_index(self, idx: int, reset_view: bool = True):
         it = self.items[idx]
         self.lbl_loupe_title.setText(f"{it.display_name}  ({it.badge_type} · {it.file_size_mb:.1f} MB)")
+        if self.develop_panel.isVisible():
+            self._sync_develop_panel_for_item(it)
         tier, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
 
         cached_full = self.raw_decoder.get_cached(it.primary_path, "full_raw", cm)
@@ -2929,6 +3350,11 @@ class MainWindow(QMainWindow):
         m.addAction("Xuất JPG Siêu Nét từ RAW...   [Ctrl+Shift+S]", lambda: self._run_modal_dialog(dlgs.ExportJpgDialog(self, default_scope="selected", parent=self)))
         m.addAction("Mở bằng Lightroom / Capture One   [Ctrl+E]", lambda: self.open_in_external_editor(photoshop=False))
         m.addAction("Mở bằng Photoshop Camera Raw   [Ctrl+R]", lambda: self.open_in_external_editor(photoshop=True))
+        m.addAction("Chỉnh ánh sáng nhanh (Loupe)   [D]", lambda: self.open_loupe_with_develop(crop=False))
+        m.addAction("Crop & Xoay thẳng ảnh   [R]", lambda: self.open_loupe_with_develop(crop=True))
+        m.addAction("Copy thông số chỉnh sáng   [Ctrl+Shift+C]", self.copy_develop_settings)
+        if self._develop_clipboard is not None:
+            m.addAction(f"Dán thông số chỉnh sáng cho {n} ảnh   [Ctrl+Shift+V]", self.paste_develop_settings)
         m.addAction("Ghi metadata ra file .XMP", self.write_xmp_selected)
         m.addSeparator()
         m.addAction(f"Copy {n} ảnh tới...   [Ctrl+Shift+Y]", lambda: self.transfer_selected(move=False))
@@ -3025,7 +3451,385 @@ class MainWindow(QMainWindow):
     def open_settings_dialog(self):
         self._run_modal_dialog(dlgs.SettingsDialog(self, self))
 
+    # ------------------------------------------------------------------
+    # Lightroom-Style Quick Develop (Tone, Presence & Crop/Straighten)
+    # ------------------------------------------------------------------
+
+    def _ensure_item_dev_params(self, it: reng.PhotoItem) -> qdev.DevelopParams:
+        if it.dev_params is None:
+            it.dev_params = qdev.DevelopParams()
+        return it.dev_params
+
+    def _sync_develop_panel_for_item(self, it: reng.PhotoItem):
+        dp = self._ensure_item_dev_params(it)
+        self.develop_panel.load_params(dp)
+        self.develop_panel.set_before_after_checked(self.loupe_canvas._before_after_peek)
+        self.develop_panel.set_paste_enabled(self._develop_clipboard is not None)
+
+    def open_loupe_with_develop(self, crop: bool = False):
+        if self.current_index < 0 or self.current_index >= len(self.items):
+            return
+        if self.center_stack.currentIndex() != 1:
+            self.open_loupe_view()
+        self.right_drawer.setVisible(False)
+        self.btn_info.setChecked(False)
+        self._sync_develop_panel_for_item(self.items[self.current_index])
+        self.develop_panel.setVisible(True)
+        self.btn_loupe_dev.setChecked(True)
+        self.develop_panel.set_active_tab(1 if crop else 0)
+        self.btn_loupe_crop.setChecked(crop)
+        self._restore_workspace_focus()
+
+    def toggle_develop_panel(self):
+        if self.current_index < 0 or self.current_index >= len(self.items):
+            return
+        if self.center_stack.currentIndex() != 1:
+            self.open_loupe_with_develop(crop=False)
+            return
+        if self.develop_panel.isVisible() and not self.develop_panel.is_crop_tab_active():
+            self._close_develop_panel()
+        else:
+            self.open_loupe_with_develop(crop=False)
+
+    def toggle_crop_mode(self):
+        if self.current_index < 0 or self.current_index >= len(self.items):
+            return
+        if self.center_stack.currentIndex() != 1:
+            self.open_loupe_with_develop(crop=True)
+            return
+        if self.develop_panel.isVisible() and self.develop_panel.is_crop_tab_active():
+            self.develop_panel.set_active_tab(0)
+            self._on_develop_committed()
+        else:
+            self.open_loupe_with_develop(crop=True)
+
+    def _on_info_drawer_toggled(self, checked: bool):
+        if checked and hasattr(self, "develop_panel") and self.develop_panel.isVisible():
+            self._close_develop_panel()
+        self.right_drawer.setVisible(checked)
+        if checked and 0 <= self.current_index < len(self.items):
+            self._update_exif_drawer(self.items[self.current_index])
+
+    def _close_develop_panel(self):
+        if self.loupe_canvas.is_crop_mode():
+            self.loupe_canvas.set_crop_mode(False)
+            self._on_develop_committed()
+        self.develop_panel.setVisible(False)
+        self.btn_loupe_dev.setChecked(False)
+        self.btn_loupe_crop.setChecked(False)
+        self._restore_workspace_focus()
+
+    def _on_develop_crop_tab_toggled(self, is_crop: bool):
+        self.btn_loupe_crop.setChecked(is_crop)
+        if 0 <= self.current_index < len(self.items):
+            self._ensure_item_dev_params(self.items[self.current_index])
+        self.loupe_canvas.set_crop_mode(is_crop)
+        self._restore_workspace_focus()
+
+    def _on_develop_live_changed(self):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        it = self.items[self.current_index]
+        dp = self._ensure_item_dev_params(it)
+        if dp.crop_constrain and abs(dp.crop_angle) >= 0.01 and not self.loupe_canvas._pm.isNull():
+            l_n, t_n, r_n, b_n = qdev.constrain_crop_to_inscribed(dp, self.loupe_canvas._pm.width(), self.loupe_canvas._pm.height())
+            dp.crop_left, dp.crop_top, dp.crop_right, dp.crop_bottom = l_n, t_n, r_n, b_n
+        self.loupe_canvas.rebuild_display_pixmap(fast_preview=True)
+        self._dev_hq_timer.start()
+
+    def _render_develop_hq_preview(self):
+        if self.center_stack.currentIndex() == 1:
+            self.loupe_canvas.rebuild_display_pixmap(fast_preview=False)
+
+    def _on_develop_committed(self):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        it = self.items[self.current_index]
+        self.loupe_canvas.rebuild_display_pixmap(fast_preview=False)
+        reng.write_xmp_metadata(it, always_for_jpg=True)
+        self.grid_list.viewport().update()
+        self._update_status_bar(extra="✓ Đã lưu chỉnh sáng / Crop vào .XMP")
+
+    def _on_canvas_crop_changed(self, committed: bool):
+        if committed:
+            self._on_develop_committed()
+
+    def _on_before_after_toggled(self, show_orig: bool):
+        self.loupe_canvas.set_before_after_peek(show_orig)
+        self._restore_workspace_focus()
+
+    def _apply_aspect_ratio_to_crop_box(self, target_ar: float):
+        if not (0 <= self.current_index < len(self.items)) or self.loupe_canvas._pm.isNull():
+            return
+        it = self.items[self.current_index]
+        dp = self._ensure_item_dev_params(it)
+        pw, ph = float(self.loupe_canvas._pm.width()), float(self.loupe_canvas._pm.height())
+        img_ar = pw / max(1.0, ph)
+        if dp.crop_constrain and abs(dp.crop_angle) >= 0.01:
+            bl, bt, br, bb = qdev.compute_inscribed_box_norm(int(pw), int(ph), dp.crop_angle)
+        else:
+            bl, bt, br, bb = 0.0, 0.0, 1.0, 1.0
+        bw, bh = br - bl, bb - bt
+        k_norm = target_ar / max(1e-4, img_ar)
+        if bw / max(1e-4, bh) > k_norm:
+            ch = bh
+            cw = ch * k_norm
+        else:
+            cw = bw
+            ch = cw / k_norm
+        cx, cy = 0.5 * (bl + br), 0.5 * (bt + bb)
+        dp.crop_left = cx - cw * 0.5
+        dp.crop_right = cx + cw * 0.5
+        dp.crop_top = cy - ch * 0.5
+        dp.crop_bottom = cy + ch * 0.5
+        self.loupe_canvas.update()
+        self._on_develop_committed()
+
+    def _on_crop_aspect_changed(self, aspect_key: str, locked: bool):
+        if not (0 <= self.current_index < len(self.items)) or self.loupe_canvas._pm.isNull():
+            return
+        if not locked or aspect_key == "free":
+            return
+        if aspect_key == "original":
+            ar = float(self.loupe_canvas._pm.width()) / max(1.0, float(self.loupe_canvas._pm.height()))
+            self._apply_aspect_ratio_to_crop_box(ar)
+            return
+        for k, _, val in qdev.ASPECT_PRESETS:
+            if k == aspect_key and val is not None:
+                self._apply_aspect_ratio_to_crop_box(float(val))
+                return
+
+    def _swap_crop_orientation(self):
+        if not (0 <= self.current_index < len(self.items)) or self.loupe_canvas._pm.isNull():
+            return
+        dp = self._ensure_item_dev_params(self.items[self.current_index])
+        pw, ph = float(self.loupe_canvas._pm.width()), float(self.loupe_canvas._pm.height())
+        cur_w_px = (dp.crop_right - dp.crop_left) * pw
+        cur_h_px = (dp.crop_bottom - dp.crop_top) * ph
+        if cur_w_px < 10 or cur_h_px < 10:
+            return
+        inv_ar = cur_h_px / cur_w_px
+        self._apply_aspect_ratio_to_crop_box(inv_ar)
+
+    def _on_crop_constrain_toggled(self, constrain: bool):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        dp = self._ensure_item_dev_params(self.items[self.current_index])
+        dp.crop_constrain = bool(constrain)
+        if constrain and abs(dp.crop_angle) >= 0.01 and not self.loupe_canvas._pm.isNull():
+            l_n, t_n, r_n, b_n = qdev.constrain_crop_to_inscribed(dp, self.loupe_canvas._pm.width(), self.loupe_canvas._pm.height())
+            dp.crop_left, dp.crop_top, dp.crop_right, dp.crop_bottom = l_n, t_n, r_n, b_n
+        self.loupe_canvas.update()
+        self._on_develop_committed()
+
+    def _auto_straighten_current(self):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        src = self.loupe_canvas.get_source_rgb()
+        if src is None:
+            return
+        est_angle = qdev.auto_detect_straighten_angle(src)
+        dp = self._ensure_item_dev_params(self.items[self.current_index])
+        dp.crop_angle = est_angle
+        if dp.crop_constrain and abs(est_angle) >= 0.01:
+            l_n, t_n, r_n, b_n = qdev.constrain_crop_to_inscribed(dp, src.shape[1], src.shape[0])
+            dp.crop_left, dp.crop_top, dp.crop_right, dp.crop_bottom = l_n, t_n, r_n, b_n
+        self.develop_panel.load_params(dp)
+        self.loupe_canvas.rebuild_display_pixmap(fast_preview=False)
+        self._on_develop_committed()
+        self._update_status_bar(extra=f"Auto Straighten: {est_angle:+.2f}°")
+
+    def copy_develop_settings(self):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        it = self.items[self.current_index]
+        if it.dev_params is None or not it.dev_params.has_tone_edits():
+            self._update_status_bar(extra="Ảnh hiện tại chưa có chỉnh sáng để Copy")
+            return
+        self._develop_clipboard = it.dev_params.clone()
+        self.develop_panel.set_paste_enabled(True)
+        self._update_status_bar(extra=f"✓ Đã Copy thông số chỉnh sáng từ {it.display_name}")
+
+    def paste_develop_settings(self):
+        if self._develop_clipboard is None:
+            return
+        targets = [self.current_index] if self.center_stack.currentIndex() == 1 else self.get_selected_indices()
+        targets = [i for i in targets if 0 <= i < len(self.items)]
+        if not targets:
+            return
+        for idx in targets:
+            it = self.items[idx]
+            dp = self._ensure_item_dev_params(it)
+            dp.copy_tone_from(self._develop_clipboard)
+            reng.write_xmp_metadata(it, always_for_jpg=True)
+        if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
+            self._sync_develop_panel_for_item(self.items[self.current_index])
+            self.loupe_canvas.rebuild_display_pixmap(fast_preview=False)
+        self.grid_list.viewport().update()
+        self._update_status_bar(extra=f"✓ Đã dán thông số chỉnh sáng cho {len(targets)} ảnh")
+
+    def quick_save_current_edited_jpg(self):
+        if not (0 <= self.current_index < len(self.items)):
+            return
+        it = self.items[self.current_index]
+        out_dir = os.path.join(os.path.dirname(it.primary_path), "_CNTPick_ChinhNhanh")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out_p, ok, msg = reng.export_single_sharp_jpg(
+                it,
+                out_dir=out_dir,
+                quality=96,
+                subsampling=0,
+                max_long_edge=0,
+                sharpen_amount=float(self.settings.get("raw_sharpen_pct", 34)) / 100.0,
+                contrast_boost=0.08 if self.settings.get("raw_contrast_polish", True) else 0.0,
+                use_paired_jpg_if_exists=False,
+                color_mode=str(self.settings.get("raw_color_mode", "camera_match")),
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ok:
+            self._update_status_bar(extra=f"✓ Đã lưu JPG nhanh: {os.path.basename(out_p)} ({msg})")
+            ans = QMessageBox.information(
+                self,
+                "Đã lưu ảnh JPG siêu nét",
+                f"Đã xuất ảnh đã chỉnh sáng / Crop tại:\n{out_p}\n({msg})",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Open,
+            )
+            if ans == QMessageBox.StandardButton.Open:
+                dlgs.open_in_explorer(out_dir)
+        else:
+            QMessageBox.warning(self, "Lỗi lưu JPG", msg)
+        self._restore_workspace_focus()
+
+    # ------------------------------------------------------------------
+    # Windows Default Image Viewer: Instant OS Open + Single-Instance + Tray
+    # ------------------------------------------------------------------
+
+    def open_path_from_os(self, target_path: str):
+        """
+        Called when double-clicking a photo/folder in Windows Explorer (or via Single-Instance IPC).
+        Opens a photo STRAIGHT into Loupe view immediately while keeping CNT Pick's exact controls!
+        """
+        if not target_path:
+            self.bring_to_front()
+            return
+        p = os.path.abspath(target_path.strip().strip('"'))
+        self.bring_to_front()
+
+        if os.path.isdir(p):
+            self.switch_main_workspace(0)
+            self.load_folder(p)
+            return
+
+        if os.path.isfile(p):
+            ext = os.path.splitext(p)[1].lower()
+            if ext not in reng.ALL_PHOTO_EXTENSIONS:
+                return
+            folder = os.path.dirname(p)
+            self.switch_main_workspace(0)
+            same_folder = bool(self.current_folder and os.path.normcase(self.current_folder) == os.path.normcase(folder) and self.items)
+            if not same_folder:
+                self.load_folder(folder)
+
+            # Locate clicked file (matches either primary_path, raw_path, or jpg_path in paired mode!)
+            norm_p = os.path.normcase(p)
+            stem_p = os.path.splitext(os.path.basename(p))[0].lower()
+            hit_idx = -1
+            for i, it in enumerate(self.items):
+                if norm_p in (os.path.normcase(it.primary_path), os.path.normcase(it.raw_path), os.path.normcase(it.jpg_path)):
+                    hit_idx = i
+                    break
+            if hit_idx < 0:
+                for i, it in enumerate(self.items):
+                    if it.stem.lower() == stem_p:
+                        hit_idx = i
+                        break
+
+            if hit_idx >= 0:
+                if hit_idx in self.visible_indices:
+                    row = self.visible_indices.index(hit_idx)
+                    self.grid_list.blockSignals(True)
+                    self.grid_list.setCurrentRow(row)
+                    self.grid_list.blockSignals(False)
+                self.current_index = hit_idx
+                self.open_loupe_view()
+
+    def bring_to_front(self):
+        if self.isHidden():
+            self.show()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        QTimer.singleShot(30, self._restore_workspace_focus)
+
+    def _setup_system_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(make_icon("logo", "#ffffff", 32), self)
+        tray.setToolTip(f"CNT Pick v{reng.APP_VERSION_STR} — Nháy đúp ảnh ngoài Windows để xem tức thì")
+        menu = QMenu()
+        menu.addAction("Mở CNT Pick", self.bring_to_front)
+        menu.addSeparator()
+        menu.addAction("Thoát hoàn toàn (Ctrl+Q)", self.force_quit_app)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda reason: self.bring_to_front() if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        tray.show()
+        self._tray_icon = tray
+
+    def setup_ipc_server(self, server_name: str):
+        QLocalServer.removeServer(server_name)
+        srv = QLocalServer(self)
+        if srv.listen(server_name):
+            srv.newConnection.connect(self._on_ipc_connection)
+            self._ipc_server = srv
+
+    def _on_ipc_connection(self):
+        if self._ipc_server is None:
+            return
+        sock = self._ipc_server.nextPendingConnection()
+        if sock is None:
+            return
+        if sock.waitForReadyRead(600):
+            raw = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+            if raw and raw != "__SHOW__":
+                self.open_path_from_os(raw)
+            else:
+                self.bring_to_front()
+        sock.disconnectFromServer()
+        sock.deleteLater()
+
+    def force_quit_app(self):
+        self._force_quit_flag = True
+        self.close()
+        QApplication.instance().quit()
+
     def closeEvent(self, event):
+        if (
+            (not self._force_quit_flag)
+            and bool(self.settings.get("minimize_to_tray", False))
+            and self._tray_icon is not None
+            and self._tray_icon.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            # Free heavy RAW RAM buffers while parked in tray
+            self.raw_decoder.clear_cache()
+            if not self._tray_notified_once:
+                self._tray_notified_once = True
+                self._tray_icon.showMessage(
+                    "CNT Pick đang chạy nền sẵn sàng",
+                    "Nháy đúp bất kỳ ảnh JPG/RAW nào ngoài Windows để mở xem tức thì (< 0.1s). Nhấn Ctrl+Q để thoát hẳn.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3200,
+                )
+            return
+
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+        if self._ipc_server is not None:
+            self._ipc_server.close()
         if hasattr(self, "ai_cull_workspace"):
             self.ai_cull_workspace.cancel_ai_scan()
         if self._thumb_worker and self._thumb_worker.isRunning():
@@ -3036,19 +3840,50 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+IPC_SERVER_NAME = "ChuToanFoto_CNTPick_SingleInstance_v6"
+
+
+def _send_to_running_instance(arg_path: str) -> bool:
+    sock = QLocalSocket()
+    sock.connectToServer(IPC_SERVER_NAME)
+    if not sock.waitForConnected(220):
+        return False
+    payload = (arg_path or "__SHOW__").encode("utf-8")
+    sock.write(payload)
+    sock.flush()
+    sock.waitForBytesWritten(350)
+    sock.disconnectFromServer()
+    return True
+
+
 def main():
     if sys.platform.startswith("win"):
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChuToanFoto.CNTPick.3")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChuToanFoto.CNTPick.6")
         except Exception:
             pass
     app = QApplication(sys.argv)
     app.setApplicationName("CNT Pick")
     app.setOrganizationName("Chu Toan Foto")
     app.setWindowIcon(make_icon("logo", "#ffffff", 32))
+
+    # Extract target image/folder path passed by Windows Explorer / Open With
+    launch_target = ""
+    for arg in sys.argv[1:]:
+        if arg and not arg.startswith("-") and os.path.exists(arg):
+            launch_target = os.path.abspath(arg)
+            break
+
+    # Single-Instance Instant Handoff (<0.1s when parked in tray or already open!)
+    if _send_to_running_instance(launch_target):
+        sys.exit(0)
+
     w = MainWindow()
+    w.setup_ipc_server(IPC_SERVER_NAME)
     w.show()
+    if launch_target:
+        QTimer.singleShot(20, lambda p=launch_target: w.open_path_from_os(p))
     sys.exit(app.exec())
 
 
