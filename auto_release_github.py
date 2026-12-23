@@ -40,7 +40,7 @@ API_RUNS_URL = f"{API_REPO_URL}/actions/runs?per_page=3"
 
 VERSION_ENGINE_FILE = "raw_engine.py"
 BUILD_SCRIPT_FILE = "build_cnt_pick.py"
-REQUIRED_FILES = ['app.py', 'raw_engine.py', 'quick_develop.py', 'dialogs.py', 'ai_culling.py', 'ai_cull_workspace.py', 'ai_studio_engine.py', 'ui_icons.py', 'build_cnt_pick.py', 'requirements.txt', 'cnt_pick.ico', 'cnt_pick_512.png', '.gitignore', '.github/workflows/build_release.yml']
+REQUIRED_FILES = ['app.py', 'raw_engine.py', 'quick_develop.py', 'explorer_quicklook.py', 'dialogs.py', 'ai_culling.py', 'ai_cull_workspace.py', 'ai_studio_engine.py', 'ui_icons.py', 'build_cnt_pick.py', 'requirements.txt', 'cnt_pick.ico', 'cnt_pick_512.png', '.gitignore', '.github/workflows/build_release.yml']
 
 
 def _run(cmd: List[str], check: bool = False) -> Tuple[int, str, str]:

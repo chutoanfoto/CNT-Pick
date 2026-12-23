@@ -1,6 +1,6 @@
 {
-  "version": "6.2.1",
-  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.2.1/CNT.Pick.exe",
-  "notes": "tinh nang moi, thay phan xem anh mac dinh cua google",
+  "version": "6.4.0",
+  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.4.0/CNT.Pick.exe",
+  "notes": "Bản mới nâng cấp tốc độ và có thêm tính năng thay app xem ảnh mặc định của window",
   "sha256": ""
 }

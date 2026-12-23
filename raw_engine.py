@@ -48,7 +48,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.2.1"
+APP_VERSION_STR = "6.4.0"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {
@@ -108,6 +108,7 @@ class PhotoItem:
     ai_decision_keep: Optional[bool] = None
     ai_reason_vi: str = ""
     dev_params: Optional[Any] = None  # quick_develop.DevelopParams (non-destructive Tone/Presence/Crop)
+    xmp_loaded: bool = True
 
     @property
     def has_develop_edits(self) -> bool:
@@ -201,6 +202,9 @@ class ConfigManager:
         "photoshop_path": "",
         "auto_check_update": True,
         "minimize_to_tray": False,
+        "open_files_in_viewer_mode": True,
+        "quicklook_space_explorer": True,
+        "autostart_tray": False,
         "update_url": DEFAULT_UPDATE_URL,
         "studio_name": "CHU TOÀN",
         "recent_folders": [],
@@ -510,27 +514,52 @@ def write_xmp_metadata(item: PhotoItem, always_for_jpg: bool = False) -> Optiona
 # Folder Scanner (Supports Paired RAW+JPG, All Separate, RAW Only, JPG Only)
 # ---------------------------------------------------------------------------
 
-def scan_folder_photos(folder: str, file_view_mode: str = "paired") -> List[PhotoItem]:
+def ensure_item_xmp_loaded(item: Optional[PhotoItem]) -> None:
+    """Lazily loads XMP rating/tag/color/develop params once when fast-scanned in Light Viewer Mode."""
+    if item is None or getattr(item, "xmp_loaded", True):
+        return
+    try:
+        rating, tagged, color = read_xmp_metadata(item.primary_path)
+        item.rating = rating
+        item.tagged = tagged
+        item.color_label = color
+        item.dev_params = read_xmp_develop(item.primary_path)
+    except Exception:
+        pass
+    item.xmp_loaded = True
+
+
+def scan_folder_photos(folder: str, file_view_mode: str = "paired", fast_scan: bool = False) -> List[PhotoItem]:
     if not folder or not os.path.isdir(folder):
         return []
 
     raw_map: Dict[str, str] = {}
     std_map: Dict[str, str] = {}
+    stat_map: Dict[str, Tuple[float, float]] = {}
     ordered_entries: List[Tuple[str, str, str]] = []
 
     try:
-        names = sorted(os.listdir(folder))
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
     except Exception:
         return []
 
-    for name in names:
-        full = os.path.join(folder, name)
-        if not os.path.isfile(full):
+    for ent in entries:
+        try:
+            if not ent.is_file():
+                continue
+        except OSError:
             continue
+        name = ent.name
         stem, ext = os.path.splitext(name)
         ext_l = ext.lower()
         if ext_l not in ALL_PHOTO_EXTENSIONS:
             continue
+        full = ent.path
+        try:
+            st = ent.stat()
+            stat_map[full] = (st.st_size / (1024.0 * 1024.0), float(st.st_mtime))
+        except OSError:
+            stat_map[full] = (0.0, 0.0)
         key = stem.lower()
         if ext_l in RAW_EXTENSIONS:
             if key not in raw_map:
@@ -544,16 +573,18 @@ def scan_folder_photos(folder: str, file_view_mode: str = "paired") -> List[Phot
     items: List[PhotoItem] = []
 
     def _make_item(primary: str, rp: str, jp: str) -> PhotoItem:
-        rating, tagged, color = read_xmp_metadata(primary)
-        dev_p = read_xmp_develop(primary)
-        sz_mb, ts, dt_str = 0.0, 0.0, ""
-        try:
-            st = os.stat(primary)
-            sz_mb = st.st_size / (1024.0 * 1024.0)
-            ts = float(st.st_mtime)
-            dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
-            pass
+        if fast_scan:
+            rating, tagged, color, dev_p = 0, False, "", None
+        else:
+            rating, tagged, color = read_xmp_metadata(primary)
+            dev_p = read_xmp_develop(primary)
+        sz_mb, ts = stat_map.get(primary, (0.0, 0.0))
+        dt_str = ""
+        if ts > 0.0:
+            try:
+                dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
         return PhotoItem(
             stem=os.path.splitext(os.path.basename(primary))[0],
             primary_path=primary,
@@ -568,6 +599,7 @@ def scan_folder_photos(folder: str, file_view_mode: str = "paired") -> List[Phot
             capture_str=dt_str,
             file_size_mb=round(sz_mb, 2),
             dev_params=dev_p,
+            xmp_loaded=(not fast_scan),
         )
 
     if file_view_mode == "paired":

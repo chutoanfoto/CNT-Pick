@@ -46,6 +46,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QImage,
+    QImageReader,
     QKeySequence,
     QPainter,
     QPainterPath,
@@ -84,9 +85,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-import ai_cull_workspace as acw
 import ai_culling as aic
 import dialogs as dlgs
+import explorer_quicklook as eql
 import quick_develop as qdev
 import raw_engine as reng
 from ui_icons import ensure_qss_control_icons, make_icon
@@ -751,17 +752,50 @@ class RawDecodeManager(QThread):
             self._cv.notify_all()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
+    @staticmethod
+    def _fast_qt_decode_std(path: str, tier: str) -> Optional[Tuple[QImage, str, int, int]]:
+        """Ultra-fast native C++ libjpeg-turbo / Qt QImageReader decoder (~30-60ms vs ~330ms Pillow)."""
+        try:
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            max_d = 1600 if tier == "embedded" else (2560 if tier == "half_raw" else None)
+            orig_sz = reader.size()
+            if max_d is not None and orig_sz.isValid():
+                ow, oh = orig_sz.width(), orig_sz.height()
+                if max(ow, oh) > max_d:
+                    sc = max_d / float(max(ow, oh))
+                    reader.setScaledSize(QSize(max(1, int(round(ow * sc))), max(1, int(round(oh * sc)))))
+            qi = reader.read()
+            if qi.isNull():
+                return None
+            w, h = qi.width(), qi.height()
+            ext_lbl = os.path.splitext(path)[1].upper().lstrip(".") or "IMG"
+            lbl = f"{ext_lbl} Gốc ({w}×{h})" if max_d is None else f"{ext_lbl} Nhanh ({w}×{h})"
+            return qi, lbl, w, h
+        except Exception:
+            return None
+
     def _decode(self, item: reng.PhotoItem, tier: str, color_mode: str, sharpen: float, contrast: float, prefer_jpg: bool):
         key = (item.primary_path, tier, color_mode)
         t0 = time.perf_counter()
         try:
-            rgb, lbl, (w, h) = reng.decode_photo_rgb(
-                item, tier=tier, sharpen_amount=sharpen, contrast_boost=contrast,
-                prefer_paired_jpg=prefer_jpg, color_mode=color_mode,
-            )
+            qi = None
+            lbl = ""
+            w, h = 0, 0
+            use_std = (not item.is_raw) or (prefer_jpg and bool(item.jpg_path) and os.path.isfile(item.jpg_path))
+            if use_std:
+                std_src = item.jpg_path if (item.jpg_path and os.path.isfile(item.jpg_path)) else item.primary_path
+                fast_res = self._fast_qt_decode_std(std_src, tier)
+                if fast_res is not None:
+                    qi, lbl, w, h = fast_res
+            if qi is None:
+                rgb, lbl, (w, h) = reng.decode_photo_rgb(
+                    item, tier=tier, sharpen_amount=sharpen, contrast_boost=contrast,
+                    prefer_paired_jpg=prefer_jpg, color_mode=color_mode,
+                )
+                c = np.ascontiguousarray(rgb)
+                qi = QImage(c.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
             ms = (time.perf_counter() - t0) * 1000.0
-            c = np.ascontiguousarray(rgb)
-            qi = QImage(c.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
             with self._lock:
                 self._cache[key] = (qi, lbl, w, h)
                 self._cache.move_to_end(key)
@@ -1021,6 +1055,20 @@ class LoupeCanvas(QWidget):
         self._crop_drag_start_pt = QPointF()
         self._crop_drag_start_box = (0.0, 0.0, 1.0, 1.0)
         self._last_draw_rect = QRectF()
+        self._toast_text = ""
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._clear_toast)
+
+    def show_toast(self, text: str, duration_ms: int = 1900):
+        self._toast_text = str(text or "")
+        if self._toast_text:
+            self._toast_timer.start(max(400, int(duration_ms)))
+        self.update()
+
+    def _clear_toast(self):
+        self._toast_text = ""
+        self.update()
 
     def _qimg_to_rgb(self, qimg: QImage) -> Optional[np.ndarray]:
         if qimg.isNull():
@@ -1030,12 +1078,14 @@ class LoupeCanvas(QWidget):
         return np.frombuffer(q_rgb.bits(), dtype=np.uint8).reshape((h, bpl))[:, :w * 3].reshape((h, w, 3)).copy()
 
     def get_source_rgb(self) -> Optional[np.ndarray]:
+        if self._raw_rgb is None and not self._qimg.isNull():
+            self._raw_rgb = self._qimg_to_rgb(self._qimg)
         return self._raw_rgb
 
     def set_photo(self, item: Optional[reng.PhotoItem], qimg: QImage, badge: str = "", upgrading: bool = False, reset_view: bool = False):
         self._item = item
         self._qimg = qimg
-        self._raw_rgb = self._qimg_to_rgb(qimg)
+        self._raw_rgb = None  # Lazy RGB conversion: 0ms overhead when viewing unedited JPG/RAW!
         self._peak_pm = QPixmap()
         self._badge = badge
         self._upgrading = upgrading
@@ -1072,7 +1122,7 @@ class LoupeCanvas(QWidget):
             self.update()
             return
 
-        src = self._raw_rgb
+        src = self.get_source_rgb()
         if src is None:
             self._pm = QPixmap.fromImage(self._qimg)
             self.update()
@@ -1324,6 +1374,19 @@ class LoupeCanvas(QWidget):
                 else:
                     self._draw_pill(p, lx, bot_y, f"NÉT {self._item.sharpness_score:.0f}", QColor(15, 118, 110, 228))
 
+        if self._toast_text:
+            p.setFont(ui_font(9.2, QFont.Weight.Bold))
+            tw = p.fontMetrics().horizontalAdvance(self._toast_text) + 28
+            th = p.fontMetrics().height() + 14
+            tx = (self.width() - tw) * 0.5
+            ty = self.height() - th - 48.0
+            tr = QRectF(tx, ty, tw, th)
+            p.setPen(QPen(QColor(74, 222, 128, 165), 1.2))
+            p.setBrush(QBrush(QColor(9, 18, 14, 236)))
+            p.drawRoundedRect(tr, th * 0.5, th * 0.5)
+            p.setPen(QColor("#86efac"))
+            p.drawText(tr, Qt.AlignmentFlag.AlignCenter, self._toast_text)
+
     def mousePressEvent(self, event):
         self.setFocus()
         if self._crop_mode and event.button() == Qt.MouseButton.LeftButton and self._item is not None:
@@ -1512,14 +1575,14 @@ class LoupeCanvas(QWidget):
 # ---------------------------------------------------------------------------
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, viewer_startup: bool = False):
         super().__init__()
         self.cfg_mgr = reng.ConfigManager()
         self.settings = self.cfg_mgr.load()
 
         self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — Duyệt RAW Siêu Nét & Lọc Ảnh AI")
         self.setWindowIcon(make_icon("logo", "#ffffff", 32))
-        self.setMinimumSize(960, 620)
+        self.setMinimumSize(780, 520)
         self.setAcceptDrops(True)
 
         self.current_folder: str = ""
@@ -1528,6 +1591,12 @@ class MainWindow(QMainWindow):
         self.current_index: int = -1
         self.ai_metrics_cache: Dict[int, Dict[str, Any]] = {}
         self._tag_filter = "all"
+
+        self._viewer_mode: bool = bool(viewer_startup)
+        self._viewer_fast_loaded: bool = False
+        self._studio_hydrated: bool = not bool(viewer_startup)
+        self._quicklook_source_hwnd: int = 0
+        self.ai_cull_workspace: Optional[Any] = None
 
         self._thumb_cache: Dict[str, QPixmap] = {}
         self._thumb_worker: Optional[ThumbAndExifWorker] = None
@@ -1554,8 +1623,15 @@ class MainWindow(QMainWindow):
         self._lock_chrome_no_focus()
         self._bind_shortcuts()
         self.apply_theme(self.settings.get("theme", "obsidian"), self.settings.get("accent", "#3b82f6"))
-        self.refresh_ai_models_pill()
-        self._refresh_sidebar_recent_and_drives()
+        if viewer_startup:
+            self._apply_viewer_chrome(True)
+        else:
+            self._ensure_ai_cull_workspace()
+            self.refresh_ai_models_pill()
+            self._refresh_sidebar_recent_and_drives()
+        self._quicklook_watcher = eql.ExplorerQuickLookWatcher(reng.ALL_PHOTO_EXTENSIONS, self)
+        self._quicklook_watcher.photo_quicklook_requested.connect(self._on_explorer_quicklook)
+        self._quicklook_watcher.set_enabled(bool(self.settings.get("quicklook_space_explorer", True)))
         self._setup_system_tray()
         self._fit_window()
 
@@ -1668,6 +1744,13 @@ class MainWindow(QMainWindow):
             self.raw_decoder.clear_cache()
             if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
                 self._load_loupe_for_index(self.current_index, reset_view=False)
+        if hasattr(self, "_quicklook_watcher"):
+            ql_on = bool(self.settings.get("quicklook_space_explorer", True))
+            self._quicklook_watcher.set_enabled(ql_on)
+            if hasattr(self, "_tray_act_quicklook") and self._tray_act_quicklook is not None:
+                self._tray_act_quicklook.blockSignals(True)
+                self._tray_act_quicklook.setChecked(ql_on)
+                self._tray_act_quicklook.blockSignals(False)
         self.refresh_ai_models_pill()
         self._update_status_bar()
 
@@ -1709,6 +1792,7 @@ class MainWindow(QMainWindow):
 
         # ============== ROW 1: MAIN STUDIO COMMAND HEADER (48px) ==============
         tb = QFrame()
+        self.top_toolbar = tb
         tb.setObjectName("TopToolbar")
         tb.setFixedHeight(48)
         tl = QHBoxLayout(tb)
@@ -1828,6 +1912,7 @@ class MainWindow(QMainWindow):
 
         # ============== ROW 2: CALIBRATED FILTER & VIEW SUB-BAR (40px) ==============
         fb = QFrame()
+        self.filter_bar = fb
         fb.setObjectName("FilterBar")
         fb.setFixedHeight(40)
         fl = QHBoxLayout(fb)
@@ -2081,6 +2166,23 @@ class MainWindow(QMainWindow):
         b_back.setFixedHeight(30)
         b_back.setIcon(make_icon("back", "#cbd5e1", 14))
         b_back.clicked.connect(self.close_loupe_or_compare)
+        self.btn_loupe_back = b_back
+
+        self.btn_v_prev = QPushButton()
+        self.btn_v_prev.setProperty("iconOnly", True)
+        self.btn_v_prev.setFixedSize(30, 30)
+        self.btn_v_prev.setIcon(make_icon("prev", "#e2e8f0", 16))
+        self.btn_v_prev.setToolTip("Ảnh trước (←)")
+        self.btn_v_prev.clicked.connect(lambda: self.step_photo(-1))
+        self.btn_v_prev.setVisible(False)
+
+        self.btn_v_next = QPushButton()
+        self.btn_v_next.setProperty("iconOnly", True)
+        self.btn_v_next.setFixedSize(30, 30)
+        self.btn_v_next.setIcon(make_icon("next", "#e2e8f0", 16))
+        self.btn_v_next.setToolTip("Ảnh sau (→)")
+        self.btn_v_next.clicked.connect(lambda: self.step_photo(1))
+        self.btn_v_next.setVisible(False)
 
         self.lbl_loupe_title = QLabel("")
         self.lbl_loupe_title.setFont(mono_font(9.0, QFont.Weight.Bold))
@@ -2129,13 +2231,30 @@ class MainWindow(QMainWindow):
         self.btn_loupe_crop.setToolTip("Mở công cụ Crop & Xoay thẳng ảnh kiểu Lightroom [Phím R]")
         self.btn_loupe_crop.clicked.connect(self.toggle_crop_mode)
 
+        self.btn_loupe_copy_img = QPushButton(" Copy ảnh")
+        self.btn_loupe_copy_img.setFixedHeight(30)
+        self.btn_loupe_copy_img.setIcon(make_icon("copy", "#38bdf8", 14))
+        self.btn_loupe_copy_img.setToolTip("Copy thẳng ảnh hiện tại vào Clipboard để dán vào Zalo / Messenger [Ctrl+C]")
+        self.btn_loupe_copy_img.clicked.connect(self.copy_current_image_to_clipboard)
+
         b_l_exp = QPushButton(" Xuất JPG Nét")
         b_l_exp.setFixedHeight(30)
         b_l_exp.setIcon(make_icon("export", "#090c10", 14))
         b_l_exp.setObjectName("GoldBtn")
         b_l_exp.clicked.connect(lambda: self._run_modal_dialog(dlgs.ExportJpgDialog(self, default_scope="selected", parent=self)))
+        self.btn_loupe_exp = b_l_exp
+
+        self.btn_v_open_studio = QPushButton(" Mở Studio đầy đủ")
+        self.btn_v_open_studio.setFixedHeight(30)
+        self.btn_v_open_studio.setIcon(make_icon("grid_studio", "#ffffff", 14))
+        self.btn_v_open_studio.setObjectName("AccentBtn")
+        self.btn_v_open_studio.setToolTip("Mở giao diện Studio đầy đủ (lưới ảnh, cây thư mục, lọc AI & xuất hàng loạt)")
+        self.btn_v_open_studio.clicked.connect(self.exit_viewer_to_studio)
+        self.btn_v_open_studio.setVisible(False)
 
         lbl_lay.addWidget(b_back)
+        lbl_lay.addWidget(self.btn_v_prev)
+        lbl_lay.addWidget(self.btn_v_next)
         lbl_lay.addSpacing(6)
         lbl_lay.addWidget(self.lbl_loupe_title, 1)
         lbl_lay.addWidget(self.cmb_loupe_color)
@@ -2144,7 +2263,9 @@ class MainWindow(QMainWindow):
         lbl_lay.addWidget(self.btn_loupe_peak)
         lbl_lay.addWidget(self.btn_loupe_dev)
         lbl_lay.addWidget(self.btn_loupe_crop)
+        lbl_lay.addWidget(self.btn_loupe_copy_img)
         lbl_lay.addWidget(b_l_exp)
+        lbl_lay.addWidget(self.btn_v_open_studio)
         lpl.addWidget(loupe_bar)
 
         self.loupe_canvas = LoupeCanvas(self, sync_peer=False)
@@ -2247,13 +2368,12 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(3, 0)
         grid_ws_lay.addWidget(self.splitter, 1)
 
-        self.ai_cull_workspace = acw.AICullWorkspace(self)
         self.main_workspace_stack.addWidget(grid_ws_page)
-        self.main_workspace_stack.addWidget(self.ai_cull_workspace)
         outer.addWidget(self.main_workspace_stack, 1)
 
         # ============== PRECISION TELEMETRY STATUS BAR ==============
         sb = QStatusBar()
+        self.status_bar_widget = sb
         sb.setFixedHeight(27)
         self.setStatusBar(sb)
         self.lbl_status_left = QLabel("Sẵn sàng · Kéo thả thư mục ảnh RAW (.ARW, .CR3, .NEF, .RAF, .DNG) để duyệt siêu nét")
@@ -2272,8 +2392,15 @@ class MainWindow(QMainWindow):
         fw = QApplication.focusWidget()
         return isinstance(fw, (QLineEdit, QTextEdit, QSpinBox))
 
+    def _ensure_ai_cull_workspace(self):
+        if self.ai_cull_workspace is None:
+            import ai_cull_workspace as acw
+            self.ai_cull_workspace = acw.AICullWorkspace(self)
+            self.main_workspace_stack.addWidget(self.ai_cull_workspace)
+        return self.ai_cull_workspace
+
     def _is_in_ai_studio(self) -> bool:
-        return hasattr(self, "main_workspace_stack") and self.main_workspace_stack.currentIndex() == 1
+        return self.ai_cull_workspace is not None and hasattr(self, "main_workspace_stack") and self.main_workspace_stack.currentIndex() == 1
 
     def _is_inside_search_box(self, widget) -> bool:
         cur = widget
@@ -2303,6 +2430,12 @@ class MainWindow(QMainWindow):
                         event.accept()
                         return True
                     self._shortcut_clear_selection()
+                    return True
+                if k_code == Qt.Key.Key_C and not self._is_typing_in_text_input():
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    self.copy_current_image_to_clipboard()
                     return True
 
         # 1. Direct clicks on Tag Checkbox, AI Keep/Reject Badge & 5 Stars inside Grid Cards
@@ -2340,7 +2473,8 @@ class MainWindow(QMainWindow):
         if etype == QEvent.Type.MouseButtonPress and self.isActiveWindow():
             if QApplication.activePopupWidget() is None and isinstance(obj, QWidget):
                 if self.isAncestorOf(obj) and not self._is_inside_search_box(obj):
-                    if obj is not self.grid_list.viewport() and obj is not self.loupe_canvas and obj is not self.ai_cull_workspace.det_canvas and obj is not self.ai_cull_workspace.grid_view.viewport():
+                    _is_ai_vp = (self.ai_cull_workspace is not None and (obj is self.ai_cull_workspace.det_canvas or obj is self.ai_cull_workspace.grid_view.viewport()))
+                    if obj is not self.grid_list.viewport() and obj is not self.loupe_canvas and not _is_ai_vp:
                         QTimer.singleShot(0, self._restore_workspace_focus)
 
         # 3. Restore focus cleanly whenever MainWindow becomes active (closing dialogs / returning from Explorer)
@@ -2360,7 +2494,7 @@ class MainWindow(QMainWindow):
             if QApplication.activePopupWidget() is not None:
                 return super().eventFilter(obj, event)
 
-            if hasattr(self, "main_workspace_stack") and self.main_workspace_stack.currentIndex() == 1:
+            if self._is_in_ai_studio():
                 if self.ai_cull_workspace.handle_key_shortcut(key):
                     return True
                 return super().eventFilter(obj, event)
@@ -2401,7 +2535,7 @@ class MainWindow(QMainWindow):
 
     def _bind_shortcuts(self):
         QShortcut(QKeySequence("Space"), self, self._shortcut_space_loupe)
-        QShortcut(QKeySequence("Return"), self, self._shortcut_space_loupe)
+        QShortcut(QKeySequence("Return"), self, self._shortcut_return_loupe)
         QShortcut(QKeySequence("Escape"), self, self._shortcut_escape)
         QShortcut(QKeySequence("Z"), self, self._shortcut_zoom_1to1)
         QShortcut(QKeySequence("H"), self, self._shortcut_hq_raw)
@@ -2439,6 +2573,13 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, self.paste_develop_settings)
         QShortcut(QKeySequence("Ctrl+Q"), self, self.force_quit_app)
 
+    def _close_viewer_and_return_focus(self):
+        src_hwnd = self._quicklook_source_hwnd
+        self._quicklook_source_hwnd = 0
+        self.close()
+        if src_hwnd:
+            QTimer.singleShot(35, lambda h=src_hwnd: eql.restore_foreground_window(h))
+
     def _shortcut_space_loupe(self):
         if self._is_typing_in_text_input():
             return
@@ -2446,9 +2587,26 @@ class MainWindow(QMainWindow):
             self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Space)
             return
         if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
-            # Pressing Enter/Space in Crop mode applies & exits Crop mode smoothly (keeping Loupe open!)
             self.develop_panel.set_active_tab(0)
             self._on_develop_committed()
+            return
+        if self._viewer_mode:
+            self._close_viewer_and_return_focus()
+            return
+        self.toggle_loupe_view()
+
+    def _shortcut_return_loupe(self):
+        if self._is_typing_in_text_input():
+            return
+        if self._is_in_ai_studio():
+            self.ai_cull_workspace.handle_key_shortcut(Qt.Key.Key_Return)
+            return
+        if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
+            self.develop_panel.set_active_tab(0)
+            self._on_develop_committed()
+            return
+        if self._viewer_mode:
+            self.exit_viewer_to_studio()
             return
         self.toggle_loupe_view()
 
@@ -2462,6 +2620,9 @@ class MainWindow(QMainWindow):
         if self.center_stack.currentIndex() == 1 and self.loupe_canvas.is_crop_mode():
             self.develop_panel.set_active_tab(0)
             self._on_develop_committed()
+            return
+        if self._viewer_mode:
+            self._close_viewer_and_return_focus()
             return
         self.close_loupe_or_compare()
 
@@ -2533,7 +2694,7 @@ class MainWindow(QMainWindow):
                 it.ai_decision_keep = bool(keep)
                 it.ai_reason_vi = "Bạn chọn Giữ từ Lưới chính" if keep else "Bạn chọn Loại từ Lưới chính"
                 changed = True
-        if changed and hasattr(self, "ai_cull_workspace"):
+        if changed and self.ai_cull_workspace is not None:
             self.ai_cull_workspace.sync_manual_override_from_main(indices, keep)
         if changed:
             self.refresh_all_views()
@@ -2653,10 +2814,16 @@ class MainWindow(QMainWindow):
         for url in event.mimeData().urls():
             p = url.toLocalFile()
             if os.path.isdir(p):
-                self.load_folder(p)
+                if self._viewer_mode:
+                    self.exit_viewer_to_studio(load_folder_override=p)
+                else:
+                    self.load_folder(p)
                 return
             if os.path.isfile(p):
-                self.load_folder(os.path.dirname(p))
+                if self._viewer_mode:
+                    self.open_photo_in_viewer(p)
+                else:
+                    self.load_folder(os.path.dirname(p))
                 return
 
     def open_folder(self):
@@ -2677,6 +2844,7 @@ class MainWindow(QMainWindow):
             self._thumb_worker.cancel()
             self._thumb_worker.wait(120)
 
+        self._viewer_fast_loaded = False
         self.current_folder = os.path.abspath(folder)
         self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
         self.settings["recent_folders"] = self.cfg_mgr.push_recent_folder(self.current_folder)
@@ -2692,7 +2860,7 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar_recent_and_drives()
         self._apply_filters(select_first=True)
         self._start_thumb_worker()
-        if hasattr(self, "ai_cull_workspace"):
+        if self.ai_cull_workspace is not None:
             self.ai_cull_workspace.sync_folder_from_main()
         self._restore_workspace_focus()
 
@@ -2713,7 +2881,7 @@ class MainWindow(QMainWindow):
     def _on_thumb_ready(self, path: str, qimg: QImage):
         self._thumb_cache[path] = QPixmap.fromImage(qimg)
         self.grid_list.viewport().update()
-        if hasattr(self, "ai_cull_workspace"):
+        if self.ai_cull_workspace is not None:
             self.ai_cull_workspace.on_thumb_updated()
 
     def _on_exif_prog(self, done: int, total: int):
@@ -2941,6 +3109,9 @@ class MainWindow(QMainWindow):
             self.cmb_loupe_color.setCurrentIndex(idx)
 
     def toggle_loupe_view(self):
+        if self._viewer_mode:
+            self.exit_viewer_to_studio()
+            return
         if self.center_stack.currentIndex() == 1:
             self.close_loupe_or_compare()
         else:
@@ -2975,18 +3146,44 @@ class MainWindow(QMainWindow):
         elif self.center_stack.currentIndex() == 2 and self._compare_canvases:
             self._compare_canvases[0].toggle_1to1()
 
+    def _sync_viewer_toolbar_for_item(self, it: reng.PhotoItem):
+        if self._viewer_mode:
+            pos_i = (self.visible_indices.index(self.current_index) + 1) if self.current_index in self.visible_indices else 1
+            tot_n = max(1, len(self.visible_indices))
+            self.lbl_loupe_title.setText(f"{pos_i}/{tot_n}  ·  {it.display_name}  ({it.badge_type} · {it.file_size_mb:.1f} MB)")
+            self.setWindowTitle(f"{it.display_name} ({pos_i}/{tot_n}) — CNT Pick Viewer")
+            self.cmb_loupe_color.setVisible(bool(it.is_raw))
+            self.btn_loupe_hq.setVisible(bool(it.is_raw))
+            self.btn_v_prev.setEnabled(pos_i > 1)
+            self.btn_v_next.setEnabled(pos_i < tot_n)
+        else:
+            self.lbl_loupe_title.setText(f"{it.display_name}  ({it.badge_type} · {it.file_size_mb:.1f} MB)")
+            self.cmb_loupe_color.setVisible(True)
+            self.btn_loupe_hq.setVisible(True)
+
     def _load_loupe_for_index(self, idx: int, reset_view: bool = True):
         it = self.items[idx]
-        self.lbl_loupe_title.setText(f"{it.display_name}  ({it.badge_type} · {it.file_size_mb:.1f} MB)")
+        reng.ensure_item_xmp_loaded(it)
+        self._sync_viewer_toolbar_for_item(it)
         if self.develop_panel.isVisible():
             self._sync_develop_panel_for_item(it)
         tier, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
 
-        cached_full = self.raw_decoder.get_cached(it.primary_path, "full_raw", cm)
-        cached_best = cached_full if (cached_full and tier != "embedded") else self.raw_decoder.get_cached(it.primary_path, tier, cm)
+        is_std_fast = (not it.is_raw) or (prefer_jpg and bool(it.jpg_path) and os.path.isfile(it.jpg_path))
+        eff_tier = ("half_raw" if tier == "embedded" else tier) if is_std_fast else tier
+        eff_cm = ("embedded" if is_std_fast else cm)
+
+        cached_full = self.raw_decoder.get_cached(it.primary_path, "full_raw", eff_cm)
+        cached_best = cached_full if (cached_full and eff_tier != "embedded") else self.raw_decoder.get_cached(it.primary_path, eff_tier, eff_cm)
         if cached_best is not None:
             qi, lbl, _, _ = cached_best
             self.loupe_canvas.set_photo(it, qi, lbl, upgrading=False, reset_view=reset_view)
+        elif is_std_fast:
+            # Single-pass ultra-fast QImageReader decode (~30-60ms, zero double-decoding!)
+            pm_th = self.get_thumb(it.primary_path)
+            if pm_th is not None and not pm_th.isNull():
+                self.loupe_canvas.set_photo(it, pm_th.toImage(), "Đang đọc ảnh...", upgrading=True, reset_view=reset_view)
+            self.raw_decoder.request(it, eff_tier, eff_cm, priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
         else:
             cached_emb = self.raw_decoder.get_cached(it.primary_path, "embedded", "embedded")
             if cached_emb is not None:
@@ -3000,29 +3197,33 @@ class MainWindow(QMainWindow):
             if tier != "embedded":
                 self.raw_decoder.request(it, tier, cm, priority=1, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
 
+        # Bidirectional prefetch (+1, -1, +2, -2, +3) so Left/Right stepping is ~0ms!
         if idx in self.visible_indices:
             row = self.visible_indices.index(idx)
-            pf_tier = "embedded" if tier == "embedded" else "half_raw"
-            pf_cm = "embedded" if tier == "embedded" else cm
-            for prio, off in enumerate((1, 2, -1, 3), start=3):
+            for prio, off in enumerate((1, -1, 2, -2, 3), start=2):
                 r2 = row + off
                 if 0 <= r2 < len(self.visible_indices):
-                    self.raw_decoder.request(self.items[self.visible_indices[r2]], pf_tier, pf_cm, priority=prio, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
+                    it2 = self.items[self.visible_indices[r2]]
+                    is_std2 = (not it2.is_raw) or (prefer_jpg and bool(it2.jpg_path) and os.path.isfile(it2.jpg_path))
+                    pf_tier = "half_raw" if is_std2 else ("embedded" if tier == "embedded" else "half_raw")
+                    pf_cm = "embedded" if (is_std2 or tier == "embedded") else cm
+                    self.raw_decoder.request(it2, pf_tier, pf_cm, priority=prio, sharpen=sharp, contrast=contrast, prefer_jpg=prefer_jpg)
 
     def _request_full_res_current(self, auto_triggered: bool = True):
-        """Auto-HQ RAW on Zoom (works even when HQ toggle is OFF or embedded_only is selected!)."""
+        """Auto-HQ RAW / Full-Res JPG on Zoom (works even when HQ toggle is OFF or embedded_only is selected!)."""
         if 0 <= self.current_index < len(self.items):
             _, cm, sharp, contrast, prefer_jpg = self._cur_raw_decode_params()
-            hq_cm = "camera_match" if cm == "embedded" else cm
             it = self.items[self.current_index]
+            is_std_only = (not it.is_raw)
+            hq_cm = "embedded" if is_std_only else ("camera_match" if cm == "embedded" else cm)
             cached_f = self.raw_decoder.get_cached(it.primary_path, "full_raw", hq_cm)
             if cached_f is not None:
-                prefix = "★ Tự động HQ RAW" if (auto_triggered and not self.btn_loupe_hq.isChecked()) else "★ HQ RAW"
+                prefix = "JPG Gốc" if is_std_only else ("★ Tự động HQ RAW" if (auto_triggered and not self.btn_loupe_hq.isChecked()) else "★ HQ RAW")
                 self.loupe_canvas.set_photo(it, cached_f[0], f"{prefix} ({cached_f[2]}×{cached_f[3]})", upgrading=False, reset_view=False)
                 return
             self.loupe_canvas._upgrading = True
             self.loupe_canvas.update()
-            self.raw_decoder.request(it, "full_raw", hq_cm, priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=False)
+            self.raw_decoder.request(it, "full_raw", hq_cm, priority=0, sharpen=sharp, contrast=contrast, prefer_jpg=is_std_only)
 
     def _on_raw_decode_failed(self, path: str, tier: str, cm: str):
         if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
@@ -3031,26 +3232,31 @@ class MainWindow(QMainWindow):
                 self.loupe_canvas.update()
 
     def _on_raw_decoded(self, path: str, tier: str, cm: str, qi: QImage, label: str, w: int, h: int, ms: float):
-        if hasattr(self, "ai_cull_workspace") and self._is_in_ai_studio():
+        if self._is_in_ai_studio():
             self.ai_cull_workspace.on_hq_raw_ready(path, tier, cm, qi, label, ms)
         if self.center_stack.currentIndex() == 1 and 0 <= self.current_index < len(self.items):
             it = self.items[self.current_index]
             if it.primary_path == path:
-                target_t, target_cm, _, _, _ = self._cur_raw_decode_params()
-                hq_cm = "camera_match" if target_cm == "embedded" else target_cm
+                target_t, target_cm, _, _, prefer_jpg = self._cur_raw_decode_params()
+                is_std_fast = (not it.is_raw) or (prefer_jpg and bool(it.jpg_path) and os.path.isfile(it.jpg_path))
+                eff_cm = "embedded" if is_std_fast else target_cm
+                hq_cm = "embedded" if (not it.is_raw) else ("camera_match" if target_cm == "embedded" else target_cm)
                 if tier == "full_raw" and cm == hq_cm:
-                    auto_z = (self.loupe_canvas._zoom >= 1.30 and not self.btn_loupe_hq.isChecked())
-                    tag_hq = f"★ Tự động HQ RAW ({w}×{h}) · {ms:.0f}ms" if auto_z else f"★ HQ RAW ({w}×{h}) · {ms:.0f}ms"
+                    if not it.is_raw:
+                        tag_hq = f"{label} · {ms:.0f}ms"
+                    else:
+                        auto_z = (self.loupe_canvas._zoom >= 1.30 and not self.btn_loupe_hq.isChecked())
+                        tag_hq = f"★ Tự động HQ RAW ({w}×{h}) · {ms:.0f}ms" if auto_z else f"★ HQ RAW ({w}×{h}) · {ms:.0f}ms"
                     self.loupe_canvas.set_photo(it, qi, tag_hq, upgrading=False, reset_view=False)
                     return
-                if tier != "embedded" and cm != target_cm:
+                if tier != "embedded" and cm != eff_cm:
                     return
-                if tier == "embedded" and target_t != "embedded":
-                    if self.raw_decoder.get_cached(path, "half_raw", target_cm) or self.raw_decoder.get_cached(path, "full_raw", hq_cm):
+                if tier == "embedded" and target_t != "embedded" and not is_std_fast:
+                    if self.raw_decoder.get_cached(path, "half_raw", eff_cm) or self.raw_decoder.get_cached(path, "full_raw", hq_cm):
                         return
                 if tier == "half_raw" and self.raw_decoder.get_cached(path, "full_raw", hq_cm):
                     return
-                still_up = (tier == "embedded" and target_t != "embedded")
+                still_up = (tier == "embedded" and target_t != "embedded" and not is_std_fast)
                 self.loupe_canvas.set_photo(it, qi, f"{label} · {ms:.0f}ms", upgrading=still_up, reset_view=False)
 
         if self.center_stack.currentIndex() == 2:
@@ -3112,6 +3318,18 @@ class MainWindow(QMainWindow):
 
     def step_photo(self, delta: int):
         if not self.visible_indices:
+            return
+        if self._viewer_mode or self._viewer_fast_loaded:
+            pos = self.visible_indices.index(self.current_index) if self.current_index in self.visible_indices else 0
+            npos = max(0, min(len(self.visible_indices) - 1, pos + delta))
+            if npos == pos and self.current_index == self.visible_indices[npos]:
+                return
+            self.current_index = self.visible_indices[npos]
+            it = self.items[self.current_index]
+            reng.ensure_item_xmp_loaded(it)
+            if self.right_drawer.isVisible():
+                self._update_exif_drawer(it)
+            self._load_loupe_for_index(self.current_index, reset_view=True)
             return
         row = self.grid_list.currentRow()
         if row < 0:
@@ -3278,6 +3496,17 @@ class MainWindow(QMainWindow):
             if len(self._compare_indices) < 2:
                 self.center_stack.setCurrentIndex(0)
 
+        if self._viewer_mode or self._viewer_fast_loaded:
+            self.visible_indices = list(range(len(self.items)))
+            if self.items:
+                cur_pos = min(len(self.items) - 1, max(0, min(rm_set)))
+                self.current_index = cur_pos
+                self._load_loupe_for_index(cur_pos, reset_view=True)
+            else:
+                self.current_index = -1
+                self.loupe_canvas.set_photo(None, QImage(), "Thư mục không còn ảnh nào", upgrading=False, reset_view=True)
+            return
+
         self._refresh_sidebar_tree()
         self._apply_filters(select_first=False, target_row=anchor_row, preserve_scroll=(cur_mode == 0))
         if cur_mode == 2 and len(self._compare_indices) >= 2:
@@ -3352,6 +3581,7 @@ class MainWindow(QMainWindow):
         m.addAction("Mở bằng Photoshop Camera Raw   [Ctrl+R]", lambda: self.open_in_external_editor(photoshop=True))
         m.addAction("Chỉnh ánh sáng nhanh (Loupe)   [D]", lambda: self.open_loupe_with_develop(crop=False))
         m.addAction("Crop & Xoay thẳng ảnh   [R]", lambda: self.open_loupe_with_develop(crop=True))
+        m.addAction("Copy ảnh vào Clipboard (dán Zalo/Messenger)   [Ctrl+C]", self.copy_current_image_to_clipboard)
         m.addAction("Copy thông số chỉnh sáng   [Ctrl+Shift+C]", self.copy_develop_settings)
         if self._develop_clipboard is not None:
             m.addAction(f"Dán thông số chỉnh sáng cho {n} ảnh   [Ctrl+Shift+V]", self.paste_develop_settings)
@@ -3412,11 +3642,16 @@ class MainWindow(QMainWindow):
         self._run_modal_dialog(dlgs.UpdateDialog(self, initial_info=self._update_info, parent=self))
 
     def switch_main_workspace(self, idx: int):
-        self.main_workspace_stack.setCurrentIndex(idx)
-        self.btn_ai_studio.setChecked(idx == 1)
         if idx == 1:
-            self.ai_cull_workspace.sync_folder_from_main()
+            if self._viewer_mode:
+                self.exit_viewer_to_studio()
+            ws = self._ensure_ai_cull_workspace()
+            self.main_workspace_stack.setCurrentIndex(1)
+            self.btn_ai_studio.setChecked(True)
+            ws.sync_folder_from_main()
         else:
+            self.main_workspace_stack.setCurrentIndex(0)
+            self.btn_ai_studio.setChecked(False)
             self.refresh_all_views()
             QTimer.singleShot(0, self._restore_workspace_focus)
 
@@ -3668,6 +3903,80 @@ class MainWindow(QMainWindow):
         self.grid_list.viewport().update()
         self._update_status_bar(extra=f"✓ Đã dán thông số chỉnh sáng cho {len(targets)} ảnh")
 
+    def copy_current_image_to_clipboard(self):
+        """Copies the current photo (including RAW color match + Tone/Crop edits) directly to Windows Clipboard for Zalo/Messenger!"""
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        qimg = QImage()
+        fname = ""
+
+        # Case 1: In Loupe / Viewer Mode -> use the already-rendered display pixmap directly (0ms!)
+        if (not self._is_in_ai_studio()) and self.center_stack.currentIndex() == 1 and not self.loupe_canvas._pm.isNull():
+            qimg = self.loupe_canvas._pm.toImage()
+            if 0 <= self.current_index < len(self.items):
+                fname = self.items[self.current_index].display_name
+        else:
+            # Case 2: In Grid / AI Studio -> decode the currently selected photo cleanly
+            if self._is_in_ai_studio() and self.ai_cull_workspace is not None:
+                sel = self.ai_cull_workspace.get_selected_item_indices()
+            else:
+                sel = self.get_selected_indices()
+            if not sel:
+                return
+            it = self.items[sel[0]]
+            reng.ensure_item_xmp_loaded(it)
+            fname = it.display_name
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                if (not it.is_raw) and (not it.has_develop_edits):
+                    res_qt = RawDecodeManager._fast_qt_decode_std(it.primary_path, "half_raw")
+                    if res_qt is not None:
+                        qimg = res_qt[0]
+                if qimg.isNull():
+                    rgb, _, _ = reng.decode_photo_rgb(
+                        it,
+                        tier="half_raw",
+                        sharpen_amount=float(self.settings.get("raw_sharpen_pct", 34)) / 100.0,
+                        contrast_boost=0.08 if self.settings.get("raw_contrast_polish", True) else 0.0,
+                        prefer_paired_jpg=bool(self.settings.get("prefer_paired_jpg", True)),
+                        color_mode=str(self.settings.get("raw_color_mode", "camera_match")),
+                    )
+                    if it.has_develop_edits:
+                        rgb = qdev.apply_develop_rgb(rgb, it.dev_params, apply_crop=True, fast_preview=False)
+                    qimg = rgb_to_qpixmap(rgb).toImage()
+            except Exception as exc:
+                self._update_status_bar(extra=f"Lỗi copy ảnh: {exc}")
+                return
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        if qimg.isNull():
+            return
+
+        # Cap at 2560px long edge so Zalo / Messenger paste is razor-sharp AND instantaneous!
+        if max(qimg.width(), qimg.height()) > 2560:
+            qimg = qimg.scaled(2560, 2560, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+
+        cb.setImage(qimg)
+        msg = f"✓ Đã Copy ảnh ({qimg.width()}×{qimg.height()}) — Ctrl+V để dán vào Zalo / Messenger"
+        if self.center_stack.currentIndex() == 1:
+            self.loupe_canvas.show_toast(msg, 2000)
+        self._update_status_bar(extra=f"✓ Đã Copy {fname} vào Clipboard (Ctrl+V dán Zalo/Messenger)")
+
+    def _on_explorer_quicklook(self, file_path: str, fg_hwnd: int):
+        """Triggered when user presses Space on a photo in Windows Explorer or Desktop."""
+        if not file_path or not os.path.isfile(file_path):
+            return
+        self._quicklook_source_hwnd = int(fg_hwnd or 0)
+        self.open_photo_in_viewer(file_path)
+
+    def _toggle_tray_quicklook(self, checked: bool):
+        self.settings["quicklook_space_explorer"] = bool(checked)
+        self.cfg_mgr.save(self.settings)
+        if hasattr(self, "_quicklook_watcher"):
+            self._quicklook_watcher.set_enabled(bool(checked))
+
     def quick_save_current_edited_jpg(self):
         if not (0 <= self.current_index < len(self.items)):
             return
@@ -3706,33 +4015,175 @@ class MainWindow(QMainWindow):
     # Windows Default Image Viewer: Instant OS Open + Single-Instance + Tray
     # ------------------------------------------------------------------
 
-    def open_path_from_os(self, target_path: str):
+    def _apply_viewer_chrome(self, viewer_on: bool):
+        self._viewer_mode = bool(viewer_on)
+        self.top_toolbar.setVisible(not viewer_on)
+        self.filter_bar.setVisible(not viewer_on)
+        self.left_sidebar.setVisible(not viewer_on)
+        self.status_bar_widget.setVisible(not viewer_on)
+        self.btn_loupe_back.setVisible(not viewer_on)
+        self.btn_v_prev.setVisible(viewer_on)
+        self.btn_v_next.setVisible(viewer_on)
+        self.btn_v_open_studio.setVisible(viewer_on)
+        self.btn_loupe_peak.setVisible(not viewer_on)
+        if viewer_on:
+            self.right_drawer.setVisible(False)
+            self.btn_info.setChecked(False)
+
+    def open_photo_in_viewer(self, file_path: str):
         """
-        Called when double-clicking a photo/folder in Windows Explorer (or via Single-Instance IPC).
-        Opens a photo STRAIGHT into Loupe view immediately while keeping CNT Pick's exact controls!
+        Ultra-Fast Light Viewer Mode (--viewer):
+        Hides Studio chrome, skips AI workspace/drive scan/thumbnails/bulk-XMP, and opens the photo immediately!
+        """
+        if not file_path:
+            self.bring_to_front()
+            return
+        p = os.path.abspath(file_path.strip().strip('"'))
+        if not os.path.isfile(p):
+            if os.path.isdir(p):
+                self.open_path_from_os(p, force_studio=True)
+            return
+        ext = os.path.splitext(p)[1].lower()
+        if ext not in reng.ALL_PHOTO_EXTENSIONS:
+            return
+
+        folder = os.path.dirname(p)
+        self._apply_viewer_chrome(True)
+        self.main_workspace_stack.setCurrentIndex(0)
+
+        same_folder = bool(
+            self.current_folder
+            and os.path.normcase(self.current_folder) == os.path.normcase(folder)
+            and self.items
+        )
+        if not same_folder:
+            if self._thumb_worker and self._thumb_worker.isRunning():
+                self._thumb_worker.cancel()
+                self._thumb_worker.wait(80)
+            self.current_folder = os.path.abspath(folder)
+            self.raw_decoder.clear_cache()
+            self._thumb_cache.clear()
+            self.ai_metrics_cache.clear()
+            fmode = str(self.cmb_ftype.currentData() or "paired")
+            self.items = reng.scan_folder_photos(self.current_folder, file_view_mode=fmode, fast_scan=True)
+            self.visible_indices = list(range(len(self.items)))
+            self._viewer_fast_loaded = True
+
+        norm_p = os.path.normcase(p)
+        stem_p = os.path.splitext(os.path.basename(p))[0].lower()
+
+        def _find_hit() -> int:
+            for i, it in enumerate(self.items):
+                if norm_p in (os.path.normcase(it.primary_path), os.path.normcase(it.raw_path), os.path.normcase(it.jpg_path)):
+                    return i
+            for i, it in enumerate(self.items):
+                if it.stem.lower() == stem_p:
+                    return i
+            return -1
+
+        hit_idx = _find_hit()
+        if hit_idx < 0:
+            # Fallback if file_view_mode filtered out the clicked format (e.g., raw_only while clicking JPG)
+            self.items = reng.scan_folder_photos(self.current_folder, file_view_mode="all", fast_scan=True)
+            self.visible_indices = list(range(len(self.items)))
+            self._viewer_fast_loaded = True
+            hit_idx = _find_hit()
+
+        if hit_idx >= 0:
+            if hit_idx not in self.visible_indices:
+                self.visible_indices = list(range(len(self.items)))
+            self.current_index = hit_idx
+            reng.ensure_item_xmp_loaded(self.items[hit_idx])
+            self.center_stack.setCurrentIndex(1)
+            self._load_loupe_for_index(hit_idx, reset_view=True)
+        self.bring_to_front()
+
+    def exit_viewer_to_studio(self, load_folder_override: str = ""):
+        """Seamlessly expands Light Viewer Mode into the full CNT Pick Studio interface on the current folder."""
+        if self.loupe_canvas.is_crop_mode():
+            self.loupe_canvas.set_crop_mode(False)
+            self.btn_loupe_crop.setChecked(False)
+        if self.develop_panel.isVisible():
+            self.develop_panel.setVisible(False)
+            self.btn_loupe_dev.setChecked(False)
+
+        self._apply_viewer_chrome(False)
+        if not self._studio_hydrated:
+            self._studio_hydrated = True
+            self._ensure_ai_cull_workspace()
+            self.refresh_ai_models_pill()
+            self._refresh_sidebar_recent_and_drives()
+
+        if load_folder_override and os.path.isdir(load_folder_override):
+            self.load_folder(load_folder_override)
+            return
+
+        if self._viewer_fast_loaded and self.current_folder and os.path.isdir(self.current_folder):
+            keep_idx = self.current_index
+            self._viewer_fast_loaded = False
+            for it in self.items:
+                reng.ensure_item_xmp_loaded(it)
+            self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
+            self.settings["recent_folders"] = self.cfg_mgr.push_recent_folder(self.current_folder)
+            self._refresh_sidebar_tree()
+            self._refresh_sidebar_recent_and_drives()
+            self.center_stack.setCurrentIndex(0)
+            self._apply_filters(select_first=False)
+            if 0 <= keep_idx < len(self.items) and keep_idx in self.visible_indices:
+                row = self.visible_indices.index(keep_idx)
+                self.grid_list.setCurrentRow(row)
+                cur_it = self.grid_list.item(row)
+                if cur_it is not None:
+                    self.grid_list.scrollToItem(cur_it, QAbstractItemView.ScrollHint.PositionAtCenter)
+            self._start_thumb_worker()
+            if self.ai_cull_workspace is not None:
+                self.ai_cull_workspace.sync_folder_from_main()
+        else:
+            if self.current_folder:
+                self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
+            else:
+                self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — Duyệt RAW Siêu Nét & Lọc Ảnh AI")
+            self.center_stack.setCurrentIndex(0)
+        self._restore_workspace_focus()
+
+    def open_path_from_os(self, target_path: str, force_studio: bool = False):
+        """
+        Called when opening a photo/folder from Windows Explorer or Single-Instance IPC.
+        Uses Light Viewer Mode for individual photo files unless force_studio=True or disabled in Settings.
         """
         if not target_path:
+            if force_studio and self._viewer_mode:
+                self.exit_viewer_to_studio()
             self.bring_to_front()
             return
         p = os.path.abspath(target_path.strip().strip('"'))
-        self.bring_to_front()
 
         if os.path.isdir(p):
-            self.switch_main_workspace(0)
-            self.load_folder(p)
+            if self._viewer_mode:
+                self.exit_viewer_to_studio(load_folder_override=p)
+            else:
+                self.switch_main_workspace(0)
+                self.load_folder(p)
+            self.bring_to_front()
             return
 
         if os.path.isfile(p):
             ext = os.path.splitext(p)[1].lower()
             if ext not in reng.ALL_PHOTO_EXTENSIONS:
                 return
+            if (not force_studio) and bool(self.settings.get("open_files_in_viewer_mode", True)):
+                self.open_photo_in_viewer(p)
+                return
+
+            if self._viewer_mode:
+                self.exit_viewer_to_studio()
+            self.bring_to_front()
             folder = os.path.dirname(p)
             self.switch_main_workspace(0)
             same_folder = bool(self.current_folder and os.path.normcase(self.current_folder) == os.path.normcase(folder) and self.items)
             if not same_folder:
                 self.load_folder(folder)
 
-            # Locate clicked file (matches either primary_path, raw_path, or jpg_path in paired mode!)
             norm_p = os.path.normcase(p)
             stem_p = os.path.splitext(os.path.basename(p))[0].lower()
             hit_idx = -1
@@ -3770,11 +4221,20 @@ class MainWindow(QMainWindow):
         tray = QSystemTrayIcon(make_icon("logo", "#ffffff", 32), self)
         tray.setToolTip(f"CNT Pick v{reng.APP_VERSION_STR} — Nháy đúp ảnh ngoài Windows để xem tức thì")
         menu = QMenu()
-        menu.addAction("Mở CNT Pick", self.bring_to_front)
+        menu.addAction("Mở CNT Pick Studio", lambda: (self.exit_viewer_to_studio() if self._viewer_mode else None, self.bring_to_front()))
+        act_ql = menu.addAction("Nhấn Space xem nhanh ngoài Windows")
+        act_ql.setCheckable(True)
+        act_ql.setChecked(bool(self.settings.get("quicklook_space_explorer", True)))
+        act_ql.toggled.connect(self._toggle_tray_quicklook)
+        self._tray_act_quicklook = act_ql
         menu.addSeparator()
         menu.addAction("Thoát hoàn toàn (Ctrl+Q)", self.force_quit_app)
         tray.setContextMenu(menu)
-        tray.activated.connect(lambda reason: self.bring_to_front() if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        tray.activated.connect(
+            lambda reason: (self.exit_viewer_to_studio() if self._viewer_mode else None, self.bring_to_front())
+            if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick)
+            else None
+        )
         tray.show()
         self._tray_icon = tray
 
@@ -3793,10 +4253,18 @@ class MainWindow(QMainWindow):
             return
         if sock.waitForReadyRead(600):
             raw = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
-            if raw and raw != "__SHOW__":
-                self.open_path_from_os(raw)
-            else:
+            if raw.startswith("VIEWER|"):
+                self.open_photo_in_viewer(raw[7:])
+            elif raw.startswith("STUDIO|"):
+                self.open_path_from_os(raw[7:], force_studio=True)
+            elif raw == "__NOOP__":
+                pass
+            elif raw in ("__SHOW_STUDIO__", "__SHOW__", ""):
+                if self._viewer_mode:
+                    self.exit_viewer_to_studio()
                 self.bring_to_front()
+            else:
+                self.open_path_from_os(raw)
         sock.disconnectFromServer()
         sock.deleteLater()
 
@@ -3814,23 +4282,24 @@ class MainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
-            # Free heavy RAW RAM buffers while parked in tray
             self.raw_decoder.clear_cache()
             if not self._tray_notified_once:
                 self._tray_notified_once = True
                 self._tray_icon.showMessage(
                     "CNT Pick đang chạy nền sẵn sàng",
-                    "Nháy đúp bất kỳ ảnh JPG/RAW nào ngoài Windows để mở xem tức thì (< 0.1s). Nhấn Ctrl+Q để thoát hẳn.",
+                    "Nháy đúp bất kỳ ảnh JPG/RAW nào ngoài Windows để mở xem tức thì (< 0.05s). Nhấn Ctrl+Q để thoát hẳn.",
                     QSystemTrayIcon.MessageIcon.Information,
-                    3200,
+                    3000,
                 )
             return
 
         if self._tray_icon is not None:
             self._tray_icon.hide()
+        if hasattr(self, "_quicklook_watcher") and self._quicklook_watcher is not None:
+            self._quicklook_watcher.stop()
         if self._ipc_server is not None:
             self._ipc_server.close()
-        if hasattr(self, "ai_cull_workspace"):
+        if self.ai_cull_workspace is not None:
             self.ai_cull_workspace.cancel_ai_scan()
         if self._thumb_worker and self._thumb_worker.isRunning():
             self._thumb_worker.cancel()
@@ -3843,12 +4312,12 @@ class MainWindow(QMainWindow):
 IPC_SERVER_NAME = "ChuToanFoto_CNTPick_SingleInstance_v6"
 
 
-def _send_to_running_instance(arg_path: str) -> bool:
+def _send_to_running_instance(payload_str: str) -> bool:
     sock = QLocalSocket()
     sock.connectToServer(IPC_SERVER_NAME)
     if not sock.waitForConnected(220):
         return False
-    payload = (arg_path or "__SHOW__").encode("utf-8")
+    payload = (payload_str or "__SHOW_STUDIO__").encode("utf-8")
     sock.write(payload)
     sock.flush()
     sock.waitForBytesWritten(350)
@@ -3868,22 +4337,53 @@ def main():
     app.setOrganizationName("Chu Toan Foto")
     app.setWindowIcon(make_icon("logo", "#ffffff", 32))
 
-    # Extract target image/folder path passed by Windows Explorer / Open With
+    # Parse CLI arguments: --tray | --viewer <img_path> | --studio <dir_or_file> | <path>
+    start_in_tray = "--tray" in sys.argv[1:]
+    explicit_viewer = "--viewer" in sys.argv[1:]
+    explicit_studio = "--studio" in sys.argv[1:]
     launch_target = ""
     for arg in sys.argv[1:]:
         if arg and not arg.startswith("-") and os.path.exists(arg):
             launch_target = os.path.abspath(arg)
             break
 
-    # Single-Instance Instant Handoff (<0.1s when parked in tray or already open!)
-    if _send_to_running_instance(launch_target):
+    if start_in_tray and not launch_target:
+        # Silent Windows startup mode: if an instance is already running, simply exit quietly!
+        if _send_to_running_instance("__NOOP__"):
+            sys.exit(0)
+        app.setQuitOnLastWindowClosed(False)
+        w = MainWindow(viewer_startup=True)
+        w.settings["minimize_to_tray"] = True
+        w.setup_ipc_server(IPC_SERVER_NAME)
+        # Keep hidden in system tray; IPC & Space Quick Look are already listening!
+        sys.exit(app.exec())
+
+    is_file_target = bool(launch_target and os.path.isfile(launch_target))
+    if explicit_viewer and is_file_target:
+        want_viewer = True
+    elif explicit_studio or not is_file_target:
+        want_viewer = False
+    else:
+        want_viewer = bool(reng.ConfigManager().load().get("open_files_in_viewer_mode", True))
+
+    if launch_target:
+        ipc_payload = ("VIEWER|" if want_viewer else "STUDIO|") + launch_target
+    else:
+        ipc_payload = "__SHOW_STUDIO__"
+
+    # Single-Instance Instant Handoff (<0.05s when parked in tray or already open!)
+    if _send_to_running_instance(ipc_payload):
         sys.exit(0)
 
-    w = MainWindow()
+    w = MainWindow(viewer_startup=want_viewer)
     w.setup_ipc_server(IPC_SERVER_NAME)
-    w.show()
-    if launch_target:
-        QTimer.singleShot(20, lambda p=launch_target: w.open_path_from_os(p))
+    if want_viewer and launch_target:
+        w.open_photo_in_viewer(launch_target)
+        w.show()
+    else:
+        w.show()
+        if launch_target:
+            QTimer.singleShot(15, lambda p=launch_target: w.open_path_from_os(p, force_studio=True))
     sys.exit(app.exec())
 
 

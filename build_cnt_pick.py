@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-CNT Pick v6.2 — Automated Windows .EXE Builder (Pure Obsidian Photo-Cards + Gold Loupe Icon + Auto-Updater)
+CNT Pick v6.4 — Automated Windows .EXE Builder (Pure Obsidian Photo-Cards + Gold Loupe Icon + Auto-Updater)
 Usage:
   1) Default (Single standalone file dist\CNT Pick.exe):
      .venv\Scripts\python.exe build_cnt_pick.py
-  2) Fast-start Portable Folder + ZIP (dist\CNT_Pick_v6_2_Portable.zip):
+  2) Fast-start Portable Folder + ZIP (dist\CNT_Pick_v6_4_Portable.zip):
      .venv\Scripts\python.exe build_cnt_pick.py --portable
 """
 
@@ -18,9 +18,9 @@ import zipfile
 from PIL import Image, ImageDraw
 
 APP_NAME = "CNT Pick"
-APP_VERSION = (6, 2, 1, 0)
+APP_VERSION = (6, 4, 0, 0)
 COMPANY_NAME = "Chu Toan Foto"
-FILE_DESC = "CNT Pick v6.2 Studio Pro - Duyet RAW Sieu Net, Loc Anh AI & Auto-Update"
+FILE_DESC = "CNT Pick v6.4 Studio Pro - Duyet RAW Sieu Net, Loc Anh AI & Auto-Update"
 
 
 def ensure_cnt_pick_icon(out_ico: str, out_png: str = "") -> str:
@@ -127,6 +127,9 @@ def main() -> int:
         "--hidden-import", "PIL.ImageFilter",
         "--hidden-import", "PySide6.QtNetwork",
         "--hidden-import", "quick_develop",
+        "--hidden-import", "ai_cull_workspace",
+        "--hidden-import", "ai_studio_engine",
+        "--hidden-import", "explorer_quicklook",
     ]
     if sys.platform.startswith("win") and os.path.isfile(ver_path):
         cmd.extend(["--version-file", ver_path])
@@ -148,7 +151,7 @@ def main() -> int:
     if rc == 0:
         dist_dir = os.path.join(here, "dist")
         if portable and os.path.isdir(os.path.join(dist_dir, APP_NAME)):
-            zip_out = os.path.join(dist_dir, "CNT_Pick_v6_2_Portable.zip")
+            zip_out = os.path.join(dist_dir, "CNT_Pick_v6_4_Portable.zip")
             with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for rd, _, files in os.walk(os.path.join(dist_dir, APP_NAME)):
                     for f in files:

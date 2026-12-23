@@ -1756,9 +1756,21 @@ class SettingsDialog(QDialog):
         r_wh.addWidget(self.lbl_win_viewer, 1)
         wl.addLayout(r_wh)
 
-        self.chk_min_tray = QCheckBox("Thu nhỏ xuống khay hệ thống khi bấm X (nháy đúp ảnh ngoài Windows mở tức thì < 0.1s)")
+        self.chk_viewer_mode = QCheckBox("Mở ảnh lẻ từ Windows bằng chế độ Viewer nhẹ (nhanh, gọn, ẩn cây thư mục)")
+        self.chk_viewer_mode.setChecked(bool(self.cfg.get("open_files_in_viewer_mode", True)))
+        wl.addWidget(self.chk_viewer_mode)
+
+        self.chk_quicklook_space = QCheckBox("Nhấn Space ngoài Windows Explorer / Desktop để xem nhanh ảnh (Quick Look kiểu macOS)")
+        self.chk_quicklook_space.setChecked(bool(self.cfg.get("quicklook_space_explorer", True)))
+        wl.addWidget(self.chk_quicklook_space)
+
+        self.chk_min_tray = QCheckBox("Thu nhỏ xuống khay hệ thống khi bấm X / Esc / Space (lần mở kế tiếp < 0.05s)")
         self.chk_min_tray.setChecked(bool(self.cfg.get("minimize_to_tray", False)))
         wl.addWidget(self.chk_min_tray)
+
+        self.chk_autostart_tray = QCheckBox("Tự khởi động ẩn dưới khay hệ thống cùng Windows (mở ảnh đầu tiên trong ngày tức thì)")
+        self.chk_autostart_tray.setChecked(bool(self.cfg.get("autostart_tray", False) or qdev.is_windows_autostart_enabled()))
+        wl.addWidget(self.chk_autostart_tray)
 
         r_wb = QHBoxLayout()
         b_reg_win = QPushButton(" Đặt làm trình xem ảnh mặc định")
@@ -1885,7 +1897,15 @@ class SettingsDialog(QDialog):
         self.cfg["photoshop_path"] = self.txt_ps.text().strip()
         self.cfg["auto_check_update"] = self.chk_auto_upd.isChecked()
         self.cfg["update_url"] = self.txt_update_url.text().strip() or reng.DEFAULT_UPDATE_URL
+        import quick_develop as qdev
+        self.cfg["open_files_in_viewer_mode"] = self.chk_viewer_mode.isChecked()
+        self.cfg["quicklook_space_explorer"] = self.chk_quicklook_space.isChecked()
         self.cfg["minimize_to_tray"] = self.chk_min_tray.isChecked()
+        want_auto = self.chk_autostart_tray.isChecked()
+        self.cfg["autostart_tray"] = want_auto
+        if want_auto:
+            self.cfg["minimize_to_tray"] = True
+        qdev.set_windows_autostart(want_auto)
 
         self.main_win.apply_updated_settings(self.cfg)
         self.accept()
@@ -1919,6 +1939,10 @@ class ShortcutsDialog(QDialog):
             ("R", "Trong Loupe: Bật / tắt công cụ Crop & Xoay thẳng ảnh (Enter áp dụng, X đổi ngang/đứng)"),
             ("\\", "Trong Loupe: Xem so sánh ảnh gốc trước khi chỉnh ánh sáng / Crop"),
             ("Ctrl + Shift + C / V", "Copy / Dán thông số chỉnh sáng nhanh sang ảnh khác (hoặc nhiều ảnh cùng lúc)"),
+            ("Space (ngoài Windows Explorer)", "Quick Look: Bật xem nhanh ảnh JPG/RAW đang chọn ngoài thư mục Windows"),
+            ("Space / Esc (Chế độ Viewer)", "Đóng nhanh cửa sổ Viewer và trả con trỏ về đúng Windows Explorer"),
+            ("Enter (Chế độ Viewer)", "Mở rộng ngay từ chế độ Viewer nhẹ sang giao diện Studio đầy đủ"),
+            ("Ctrl + C", "Copy ảnh hiện tại (kèm RAW màu máy & chỉnh sáng/Crop) vào Clipboard dán Zalo / Messenger"),
             ("Ctrl + Q", "Thoát hoàn toàn ứng dụng (khi bật chạy nền khay hệ thống)"),
             ("T", "Tag / bỏ tag ảnh"),
             ("1 ... 5 , 0", "Chấm 1–5 sao, xóa sao"),

@@ -607,13 +607,13 @@ APP_REG_NAME = "CNT Pick"
 def _get_launch_command_and_icon() -> Tuple[str, str]:
     if getattr(sys, "frozen", False):
         exe = os.path.abspath(sys.executable)
-        return f'"{exe}" "%1"', f'"{exe}",0'
+        return f'"{exe}" --viewer "%1"', f'"{exe}",0'
     py_dir = os.path.dirname(os.path.abspath(sys.executable))
     pyw = os.path.join(py_dir, "pythonw.exe")
     runner = pyw if os.path.isfile(pyw) else os.path.abspath(sys.executable)
     app_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
     ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cnt_pick.ico")
-    return f'"{runner}" "{app_py}" "%1"', f'"{ico}"' if os.path.isfile(ico) else f'"{runner}",0'
+    return f'"{runner}" "{app_py}" --viewer "%1"', f'"{ico}"' if os.path.isfile(ico) else f'"{runner}",0'
 
 
 def is_registered_windows_viewer() -> bool:
@@ -666,12 +666,18 @@ def register_windows_image_viewer() -> Tuple[bool, str]:
 
         _set(r"Software\RegisteredApplications", APP_REG_NAME, cap_key)
 
+        # 2b. Also update Applications\CNT Pick.exe so Windows manual "Open with" ALWAYS uses --viewer!
+        if getattr(sys, "frozen", False):
+            exe_name = os.path.basename(os.path.abspath(sys.executable))
+            _set(rf"Software\Classes\Applications\{exe_name}\shell\open\command", "", cmd_str)
+            _set(rf"Software\Classes\Applications\{exe_name}\DefaultIcon", "", icon_str)
+
         # 3. Right-click Explorer context menu on folders ("Mở thư mục bằng CNT Pick")
         for dir_key in (r"Software\Classes\Directory\shell\CNTPick", r"Software\Classes\Directory\Background\shell\CNTPick"):
             _set(dir_key, "", "Mở thư mục bằng CNT Pick")
             _set(dir_key, "Icon", icon_str)
             arg = "%1" if "Background" not in dir_key else "%V"
-            dir_cmd = cmd_str.replace('"%1"', f'"{arg}"')
+            dir_cmd = cmd_str.replace('--viewer "%1"', f'--studio "{arg}"')
             _set(rf"{dir_key}\command", "", dir_cmd)
 
         # Notify Windows Shell to refresh file associations immediately
@@ -712,6 +718,8 @@ def unregister_windows_image_viewer() -> Tuple[bool, str]:
                 pass
 
         _del_tree(rf"Software\Classes\{PROG_ID}")
+        if getattr(sys, "frozen", False):
+            _del_tree(rf"Software\Classes\Applications\{os.path.basename(os.path.abspath(sys.executable))}")
         _del_tree(r"Software\ChuToanFoto\CNTPick")
         _del_tree(r"Software\Classes\Directory\shell\CNTPick")
         _del_tree(r"Software\Classes\Directory\Background\shell\CNTPick")
@@ -742,6 +750,51 @@ def open_windows_default_apps_settings() -> None:
             os.startfile("ms-settings:defaultapps")
         except Exception:
             pass
+
+
+RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_REG_NAME = "CNTPick"
+
+
+def _get_autostart_tray_command() -> str:
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        return f'"{exe}" --tray'
+    py_dir = os.path.dirname(os.path.abspath(sys.executable))
+    pyw = os.path.join(py_dir, "pythonw.exe")
+    runner = pyw if os.path.isfile(pyw) else os.path.abspath(sys.executable)
+    app_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")
+    return f'"{runner}" "{app_py}" --tray'
+
+
+def is_windows_autostart_enabled() -> bool:
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, RUN_REG_NAME)
+            return bool(str(val or "").strip())
+    except Exception:
+        return False
+
+
+def set_windows_autostart(enabled: bool) -> Tuple[bool, str]:
+    if not sys.platform.startswith("win"):
+        return False, "Tự khởi động cùng Windows chỉ hỗ trợ trên Windows."
+    try:
+        import winreg
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_WRITE) as k:
+            if enabled:
+                winreg.SetValueEx(k, RUN_REG_NAME, 0, winreg.REG_SZ, _get_autostart_tray_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_REG_NAME)
+                except OSError:
+                    pass
+        return True, "Đã bật tự khởi động ngầm cùng Windows." if enabled else "Đã tắt tự khởi động cùng Windows."
+    except Exception as exc:
+        return False, f"Không thể cập nhật khởi động cùng Windows: {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -1016,8 +1069,8 @@ if HAS_PYSIDE6:
 
             self._sliders: Dict[str, _LrSliderRow] = {}
 
-            def _add(key: str, label: str, lo: float, hi: float, scale: int = 1, dec: int = 0, rainbow: bool = False):
-                row = _LrSliderRow(label, lo, hi, scale=scale, decimals=dec, rainbow_track=rainbow)
+            def _add(key: str, label: str, lo: float, hi: float, scale: int = 1, decimals: int = 0, rainbow: bool = False):
+                row = _LrSliderRow(label, lo, hi, scale=scale, decimals=decimals, rainbow_track=rainbow)
                 row.valueChangedLive.connect(lambda v, k=key: self._on_slider_live(k, v))
                 row.valueCommitted.connect(lambda v, k=key: self._on_slider_commit(k, v))
                 self._sliders[key] = row
@@ -1025,7 +1078,7 @@ if HAS_PYSIDE6:
 
             # Group 1: Tone (Exposure, Contrast)
             vl.addWidget(_sec_lbl("Tone"))
-            _add("exposure", "Exposure", -4.0, 4.0, scale=20, dec=2)
+            _add("exposure", "Exposure", -4.0, 4.0, scale=20, decimals=2)
             _add("contrast", "Contrast", -100, 100)
 
             vl.addWidget(_divider())

@@ -524,6 +524,29 @@ def make_icon(name: str, color: str = "#cbd5e1", size: int = 18) -> QIcon:
         p.drawRect(QRectF(m + w * 0.24, m + w * 0.08, w * 0.44, w * 0.28))
         p.drawRect(QRectF(m + w * 0.22, m + w * 0.54, w * 0.56, w * 0.38))
 
+    elif name == "prev":
+        p.drawPolyline(QPolygonF([
+            QPointF(cx + w * 0.16, m + w * 0.16),
+            QPointF(cx - w * 0.18, cy),
+            QPointF(cx + w * 0.16, s - m - w * 0.16),
+        ]))
+
+    elif name == "next":
+        p.drawPolyline(QPolygonF([
+            QPointF(cx - w * 0.16, m + w * 0.16),
+            QPointF(cx + w * 0.18, cy),
+            QPointF(cx - w * 0.16, s - m - w * 0.16),
+        ]))
+
+    elif name == "grid_studio":
+        p.setBrush(QBrush(fill_soft))
+        g_sz = w * 0.42
+        g_r = s * 0.06
+        p.drawRoundedRect(QRectF(m, m, g_sz, g_sz), g_r, g_r)
+        p.drawRoundedRect(QRectF(s - m - g_sz, m, g_sz, g_sz), g_r, g_r)
+        p.drawRoundedRect(QRectF(m, s - m - g_sz, g_sz, g_sz), g_r, g_r)
+        p.drawRoundedRect(QRectF(s - m - g_sz, s - m - g_sz, g_sz, g_sz), g_r, g_r)
+
     elif name == "monitor":
         p.setBrush(QBrush(fill_soft))
         p.drawRoundedRect(QRectF(m, m + w * 0.08, w, w * 0.64), s * 0.09, s * 0.09)
