@@ -1,35 +1,18 @@
 ========================================================================
-  HUONG DAN PHAT HANH BAN CAP NHAT 1 CHAM CHO CNT PICK (GITHUB RELEASES)
+  CNT PICK v6.5 — HUONG DAN 1 NUT DUY NHAT (BUILD EXE & DAY GITHUB)
 ========================================================================
 
-CNT Pick v6.1.0 da mac dinh ket noi san toi link GitHub Releases:
-  https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest
-(Dong bo cung tai khoan chutoanfoto giong CNT Tilt!)
+Tat ca moi lenh (tat app cu, chep de file giai nen, cai thu vien .venv,
+dong goi dist\CNT Pick.exe, kiem tra loi code, commit, push main va
+day tag Release len GitHub) da duoc gom gon vao DUNG 1 FILE DUY NHAT:
 
-CACH DAY BAN CAP NHAT MOI (VI DU: v6.2.0):
-------------------------------------------------------------------------
-Buoc 1: Tang phien ban trong code truoc khi build:
-  - Trong raw_engine.py   : APP_VERSION_STR = "6.2.0"
-  - Trong build_cnt_pick.py: APP_VERSION = (6, 2, 0, 0)
+  >>>  1_NUT_BUILD_EXE_VA_DAY_GITHUB.bat  <<<
 
-Buoc 2: Dong goi file .exe moi:
-  .venv\Scripts\python.exe build_cnt_pick.py
-  -> Lay file: dist\CNT Pick.exe
-
-Buoc 3: Tao Release tren GitHub (repo chutoanfoto/CNT-Pick, che do Public):
-  1. Vao https://github.com/chutoanfoto/CNT-Pick/releases/new
-  2. Tag version : v6.2.0
-  3. Release title: CNT Pick v6.2.0
-  4. Mo ta thay doi (se hien thi truc tiep trong hop thoai Cap nhat cua app!)
-  5. Keo tha file dist\CNT Pick.exe vao muc "Attach binaries"
-  6. Bam "Publish release"
-
-KET QUA:
-  Tat ca may dang chay CNT Pick v6.1.0 khi mo len (sau ~3 giay) se tu dong
-  hien nut xanh "● Ban moi v6.2.0" o thanh tren cung. Chi can bam 1 cham ->
-  App tu tai, kiem tra an toan, tu thay file CNT Pick.exe va khoi dong lai.
-  100% Bo nho AI Studio, 4 Model ONNX, Preset va Cai dat duoc giu nguyen!
-
-LUU Y:
-  Neu ban doi ten repo GitHub hoac dung link version.json rieng, co the doi
-  truc tiep trong: Cai dat (icon banh rang) > Chung > Nguon cap nhat.
+CACH DUNG (KHONG CAN MO CMD HAY GO BAT KY LENH NAO):
+  1. Giai nen file ZIP vao thu muc D:\CNT Pick (cho phep chep de).
+  2. Nhay dup vao file:  1_NUT_BUILD_EXE_VA_DAY_GITHUB.bat
+  3. Bam [Enter] 2-3 lan de xac nhan phien ban (vd: 6.5.0).
+  4. Xong!
+     - File dist\CNT Pick.exe moi nhat da duoc dong goi san tren may ban.
+     - Ma nguon & tag v6.5.0 da duoc day len GitHub (chutoanfoto/CNT-Pick)
+       de GitHub Actions tu tao ban Release cho may ban be tu dong cap nhat!

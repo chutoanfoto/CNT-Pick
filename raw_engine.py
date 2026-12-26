@@ -15,6 +15,7 @@ Combines TMV PhotoPick's complete wedding/event workflow with true LibRaw 3-Tier
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -48,7 +49,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.4.0"
+APP_VERSION_STR = "6.5.0"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {
@@ -205,6 +206,11 @@ class ConfigManager:
         "open_files_in_viewer_mode": True,
         "quicklook_space_explorer": True,
         "autostart_tray": False,
+        "loupe_fullscreen": True,
+        "left_sidebar_width": 225,
+        "right_drawer_width": 272,
+        "open_tabs": [],
+        "active_tab_index": 0,
         "update_url": DEFAULT_UPDATE_URL,
         "studio_name": "CHU TOÀN",
         "recent_folders": [],
@@ -1890,15 +1896,58 @@ def download_update_file(
         return False, f"Lỗi tải bản cập nhật: {exc}"
 
 
-def launch_windows_exe_self_update(new_exe_path: str) -> Tuple[bool, str]:
+def clean_pyinstaller_env() -> Dict[str, str]:
+    """Strips PyInstaller _MEI/_PYI env vars so a freshly spawned EXE runs as an isolated top-level app."""
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith("_PYI_") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(k, None)
+    return env
+
+
+def _build_hidden_ps_update_b64(cur_exe: str, new_exe: str, bak_exe: str, pid: int) -> str:
+    """Builds a UTF-16LE Base64 PowerShell command (zero temp .bat/.ps1 files, full Vietnamese Unicode path safe)."""
+    def _ps_q(s: str) -> str:
+        return "'" + s.replace("'", "''") + "'"
+
+    ps_script = (
+        f"$pidOld = {int(pid)}; "
+        f"$cur = {_ps_q(cur_exe)}; "
+        f"$new = {_ps_q(new_exe)}; "
+        f"$bak = {_ps_q(bak_exe)}; "
+        "try { Wait-Process -Id $pidOld -Timeout 7 -ErrorAction SilentlyContinue } catch {}; "
+        "try { $p = Get-Process -Id $pidOld -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $pidOld -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 450 } } catch {}; "
+        "Start-Sleep -Milliseconds 350; "
+        "$ok = $false; "
+        "for ($i = 0; $i -lt 30; $i++) { "
+        "  try { "
+        "    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; "
+        "    if (Test-Path -LiteralPath $cur) { Move-Item -LiteralPath $cur -Destination $bak -Force }; "
+        "    Move-Item -LiteralPath $new -Destination $cur -Force; "
+        "    if (Test-Path -LiteralPath $cur) { $ok = $true; break }; "
+        "  } catch { Start-Sleep -Milliseconds 300 } "
+        "}; "
+        "if ($ok) { "
+        "  if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }; "
+        "  Start-Process -FilePath $cur; "
+        "} else { "
+        "  if ((-not (Test-Path -LiteralPath $cur)) -and (Test-Path -LiteralPath $bak)) { Move-Item -LiteralPath $bak -Destination $cur -Force -ErrorAction SilentlyContinue }; "
+        "  if (Test-Path -LiteralPath $cur) { Start-Process -FilePath $cur }; "
+        "}"
+    )
+    return base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+
+
+def launch_windows_exe_self_update(new_exe_path: str, target_version: str = "") -> Tuple[bool, str]:
     """
-    Spawns a tiny detached Windows batch updater that:
-      1) Waits until the current CNT Pick.exe PID exits cleanly
-      2) Atomically replaces current CNT Pick.exe with new_exe_path (keeping .bak fallback)
-      3) Relaunches the updated CNT Pick.exe automatically
-      4) Deletes itself cleanly
-    All user settings, AI Memory (%LOCALAPPDATA%\\CNT_Pick\\AI_Memory + CNT_Pick_AI_Memory),
-    presets & 4 offline ONNX models stay 100% untouched!
+    100% Silent, Zero-CMD-Window Windows Self-Updater (Windows 10 & Windows 11 Terminal safe):
+      - Primary (when updating to v6.5.0+): Launches the newly downloaded GUI-subsystem EXE itself
+        with `--apply-self-update <pid> <cur_exe>`. Because CNT Pick.exe is compiled with --windowed
+        (IMAGE_SUBSYSTEM_WINDOWS_GUI), Windows NEVER allocates a console/CMD window!
+      - Fallback (older/custom binary): Runs hidden PowerShell `-EncodedCommand` with ONLY
+        `CREATE_NO_WINDOW` (NEVER combined with DETACHED_PROCESS!) + `STARTF_USESHOWWINDOW/SW_HIDE`
+        + DEVNULL streams — zero .bat files, zero CMD flash!
+    All AI Memory, 4 ONNX models, presets & user settings remain 100% intact.
     """
     if not sys.platform.startswith("win"):
         return False, "Tự thay thế file .exe chỉ hỗ trợ trên Windows."
@@ -1911,47 +1960,48 @@ def launch_windows_exe_self_update(new_exe_path: str) -> Tuple[bool, str]:
     new_exe = os.path.abspath(new_exe_path)
     bak_exe = cur_exe + ".bak"
     pid = os.getpid()
+    clean_env = clean_pyinstaller_env()
 
-    bat_path = os.path.join(get_app_data_dir(), "_cnt_pick_apply_update.bat")
-    bat_script = f"""@echo off
-chcp 65001 >nul
-setlocal
-set "CUR_EXE={cur_exe}"
-set "NEW_EXE={new_exe}"
-set "BAK_EXE={bak_exe}"
-set "PID={pid}"
+    # Primary: Pure Win32 GUI-subsystem self-apply (0% CMD, 0% script files, 0% AV false positives!)
+    use_gui_self = (not target_version) or (parse_semver(target_version) >= (6, 5, 0))
+    if use_gui_self:
+        try:
+            subprocess.Popen(
+                [new_exe, "--apply-self-update", str(pid), cur_exe],
+                env=clean_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return True, "Đang cài đặt bản mới ngầm (không hiện CMD) và khởi động lại..."
+        except Exception:
+            pass
 
-:WAIT_EXIT
-tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul
-if not errorlevel 1 (
-    timeout /t 1 /nobreak >nul
-    goto WAIT_EXIT
-)
-timeout /t 1 /nobreak >nul
-
-if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-move /y "%CUR_EXE%" "%BAK_EXE%" >nul 2>&1
-move /y "%NEW_EXE%" "%CUR_EXE%" >nul 2>&1
-
-if exist "%CUR_EXE%" (
-    if exist "%BAK_EXE%" del /f /q "%BAK_EXE%" >nul 2>&1
-    start "" "%CUR_EXE%"
-) else (
-    if exist "%BAK_EXE%" move /y "%BAK_EXE%" "%CUR_EXE%" >nul 2>&1
-    start "" "%CUR_EXE%"
-)
-del "%~f0" >nul 2>&1
-"""
+    # Fallback: Hidden PowerShell EncodedCommand (CREATE_NO_WINDOW ONLY + SW_HIDE, NEVER DETACHED_PROCESS!)
     try:
-        with open(bat_path, "w", encoding="utf-8") as f:
-            f.write(bat_script)
+        enc_cmd = _build_hidden_ps_update_b64(cur_exe, new_exe, bak_exe, pid)
         CREATE_NO_WINDOW = 0x08000000
-        DETACHED_PROCESS = 0x00000008
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
         subprocess.Popen(
-            ["cmd.exe", "/c", bat_path],
-            creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass",
+                "-EncodedCommand", enc_cmd,
+            ],
+            env=clean_env,
+            startupinfo=si,
+            creationflags=CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             close_fds=True,
         )
-        return True, "Đang áp dụng bản cập nhật và tự khởi động lại..."
+        return True, "Đang cài đặt bản mới ngầm (không hiện CMD) và khởi động lại..."
     except Exception as exc:
         return False, f"Không thể khởi chạy trình thay thế bản mới: {exc}"

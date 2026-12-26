@@ -1,6 +1,6 @@
 {
-  "version": "6.4.0",
-  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.4.0/CNT.Pick.exe",
-  "notes": "Bản mới nâng cấp tốc độ và có thêm tính năng thay app xem ảnh mặc định của window",
+  "version": "6.5.0",
+  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.5.0/CNT.Pick.exe",
+  "notes": "CNT Pick v6.5.0:\n- Sửa triệt để lỗi bật cửa sổ CMD khi cập nhật 100%: dùng cơ chế tự cập nhật ngầm GUI không dùng .bat/CMD + bắt buộc khởi động lại ngay kiểu TMV khi tải đủ 100%\n- Tab thư mục giống Chrome: mở nhiều thư mục song song (Ctrl+N), đóng tab (Ctrl+W), chuyển tab (Ctrl+Tab), kéo đổi thứ tự, chuột giữa/Ctrl+Click mở tab mới, đóng hết về trang chủ và tự khôi phục tab cũ\n- Thanh địa chỉ & điều hướng: dán đường dẫn (kể cả có dấu ngoặc kép) + Enter mở ngay, Ctrl+L nhảy tới thanh địa chỉ, Ctrl+Enter mở tab mới, nút ← → ↑ (Alt+←/→/↑)\n- Lọc sao & nhãn màu chọn nhiều mức cùng lúc (kiểu Photo Mechanic/Bridge): 0★ 1 2 3 4 5★ và các ô màu, bỏ tích ô vuông tạm tắt lọc mà vẫn giữ lựa chọn\n- Xem ảnh lớn toàn màn hình trên Windows (ẩn thanh tiêu đề chống bấm nhầm X, nút ← Quay lại & phím F11)\n- Kéo đổi độ rộng thanh bên trái/phải tùy ý, tự nhớ kích thước và nháy đúp mép để về mặc định\n- Báo lỗi & chụp màn hình ngay trong app (đính kèm tối đa 3 ảnh bằng chụp 1 nút, Ctrl+V hoặc kéo thả)\n- Bảng phím tắt mới xếp ngang 3 cột theo nhóm, gọn gàng không tràn màn hình",
   "sha256": ""
 }

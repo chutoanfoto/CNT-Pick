@@ -4,5 +4,9 @@ __pycache__/
 build/
 dist/
 *.spec
+*.zip
 version_info.txt
 _app_data_cnt_pick/
+CNT_Pick_v*/
+CNT_Pick_AI_Memory/*.json
+CNT_Pick_AI_Memory/backups/

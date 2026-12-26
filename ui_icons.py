@@ -547,6 +547,47 @@ def make_icon(name: str, color: str = "#cbd5e1", size: int = 18) -> QIcon:
         p.drawRoundedRect(QRectF(m, s - m - g_sz, g_sz, g_sz), g_r, g_r)
         p.drawRoundedRect(QRectF(s - m - g_sz, s - m - g_sz, g_sz, g_sz), g_r, g_r)
 
+    elif name == "forward":
+        p.drawLine(QPointF(m, cy), QPointF(s - m - 2, cy))
+        p.drawPolyline(QPolygonF([
+            QPointF(s - m - w * 0.34, m + w * 0.18),
+            QPointF(s - m - 2, cy),
+            QPointF(s - m - w * 0.34, s - m - w * 0.18),
+        ]))
+
+    elif name == "plus":
+        p.drawLine(QPointF(cx, m + w * 0.12), QPointF(cx, s - m - w * 0.12))
+        p.drawLine(QPointF(m + w * 0.12, cy), QPointF(s - m - w * 0.12, cy))
+
+    elif name == "fullscreen":
+        arm = w * 0.28
+        p.drawPolyline(QPolygonF([QPointF(m, m + arm), QPointF(m, m), QPointF(m + arm, m)]))
+        p.drawPolyline(QPolygonF([QPointF(s - m - arm, m), QPointF(s - m, m), QPointF(s - m, m + arm)]))
+        p.drawPolyline(QPolygonF([QPointF(m, s - m - arm), QPointF(m, s - m), QPointF(m + arm, s - m)]))
+        p.drawPolyline(QPolygonF([QPointF(s - m - arm, s - m), QPointF(s - m, s - m), QPointF(s - m, s - m - arm)]))
+
+    elif name == "camera":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(m, m + w * 0.20, w, w * 0.66), s * 0.10, s * 0.10)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(m + w * 0.26, m + w * 0.20), QPointF(m + w * 0.36, m + w * 0.06))
+        p.drawLine(QPointF(m + w * 0.36, m + w * 0.06), QPointF(s - m - w * 0.36, m + w * 0.06))
+        p.drawLine(QPointF(s - m - w * 0.36, m + w * 0.06), QPointF(s - m - w * 0.26, m + w * 0.20))
+        p.drawEllipse(QPointF(cx, cy + w * 0.04), w * 0.19, w * 0.19)
+
+    elif name == "bug":
+        p.setBrush(QBrush(fill_soft))
+        p.drawRoundedRect(QRectF(cx - w * 0.25, m + w * 0.26, w * 0.50, w * 0.62), w * 0.25, w * 0.25)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(cx - w * 0.16, m + w * 0.10, w * 0.32, w * 0.28), 0, 180 * 16)
+        p.drawLine(QPointF(cx, m + w * 0.32), QPointF(cx, s - m - w * 0.12))
+        p.drawLine(QPointF(cx - w * 0.08, m + w * 0.12), QPointF(cx - w * 0.22, m))
+        p.drawLine(QPointF(cx + w * 0.08, m + w * 0.12), QPointF(cx + w * 0.22, m))
+        for dy in (0.40, 0.58, 0.76):
+            yy = m + w * dy
+            p.drawLine(QPointF(cx - w * 0.25, yy), QPointF(m, yy + (w * 0.06 if dy > 0.5 else -w * 0.04)))
+            p.drawLine(QPointF(cx + w * 0.25, yy), QPointF(s - m, yy + (w * 0.06 if dy > 0.5 else -w * 0.04)))
+
     elif name == "monitor":
         p.setBrush(QBrush(fill_soft))
         p.drawRoundedRect(QRectF(m, m + w * 0.08, w, w * 0.64), s * 0.09, s * 0.09)

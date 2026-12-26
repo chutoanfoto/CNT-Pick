@@ -20,13 +20,15 @@ import shutil
 import subprocess
 import sys
 import threading
+import platform
 import time
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QSize, Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QApplication,
@@ -1615,6 +1617,10 @@ class SettingsDialog(QDialog):
         rl.addWidget(self.chk_pref_jpg)
         lay.addWidget(c_raw)
 
+        self.chk_loupe_fs = QCheckBox("Xem ảnh lớn toàn màn hình trên Windows (ẩn thanh tiêu đề, tránh bấm nhầm nút X)")
+        self.chk_loupe_fs.setChecked(bool(self.cfg.get("loupe_fullscreen", True)))
+        lay.addWidget(self.chk_loupe_fs)
+
         self.chk_auto_adv = QCheckBox("Tự chuyển sang ảnh kế tiếp sau khi chấm sao / tag")
         self.chk_auto_adv.setChecked(bool(self.cfg.get("auto_advance", False)))
         lay.addWidget(self.chk_auto_adv)
@@ -1890,6 +1896,7 @@ class SettingsDialog(QDialog):
         self.cfg["raw_sharpen_pct"] = self.sp_raw_sh.value()
         self.cfg["raw_contrast_polish"] = self.chk_contrast.isChecked()
         self.cfg["prefer_paired_jpg"] = self.chk_pref_jpg.isChecked()
+        self.cfg["loupe_fullscreen"] = self.chk_loupe_fs.isChecked()
         self.cfg["auto_advance"] = self.chk_auto_adv.isChecked()
         self.cfg["wheel_mode"] = str(self.cmb_wheel.currentData() or "zoom")
         self.cfg["always_write_xmp"] = self.chk_xmp.isChecked()
@@ -1912,74 +1919,135 @@ class SettingsDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# 8. Keyboard Shortcuts Cheat-Sheet Dialog (?)
+# 8. Keyboard Shortcuts Cheat-Sheet Dialog (?) — 3-Column Grouped Horizontal Layout
 # ---------------------------------------------------------------------------
 
 class ShortcutsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"Phím tắt — CNT Pick v{reng.APP_VERSION_STR}")
-        self.resize(560, 580)
+        self.resize(1020, 560)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(8)
+        lay.setContentsMargins(18, 15, 18, 14)
+        lay.setSpacing(10)
 
-        lay.addLayout(_dialog_header("help", "Phím tắt nhanh (Chuẩn Studio / Lightroom)", "#60a5fa"))
+        lay.addLayout(_dialog_header("help", "Bảng phím tắt nhanh theo nhóm (3 cột — Chuẩn Studio / Lightroom)", "#60a5fa"))
 
-        rows = [
-            ("←  →  ↑  ↓", "Di chuyển ảnh (giữ Shift để chọn nhiều ảnh)"),
-            ("Space / Enter / Nháy đúp", "Mở xem ảnh lớn siêu nét (Loupe) / đóng"),
-            ("Z  hoặc nhấp chuột giữa", "Phóng to 100% (tự động bật HQ RAW siêu nét cả Lưới chính & Lọc AI!) ↔ vừa màn hình"),
-            ("H", "Bật / tắt thủ công chế độ HQ RAW Full-Res 100% cảm biến"),
-            ("Lăn chuột trong Loupe", "Phóng to, thu nhỏ quanh vị trí con trỏ"),
-            ("M", "Trong Loupe: đổi nhanh Màu máy (RAW Nét) ↔ Preview máy gốc"),
-            ("K", "Bật / tắt Focus Peaking (báo nét xanh trên vùng nét căng)"),
-            ("D", "Trong Loupe: Bật / tắt bảng Chỉnh ánh sáng nhanh (Tone & Presence kiểu Lightroom)"),
-            ("R", "Trong Loupe: Bật / tắt công cụ Crop & Xoay thẳng ảnh (Enter áp dụng, X đổi ngang/đứng)"),
-            ("\\", "Trong Loupe: Xem so sánh ảnh gốc trước khi chỉnh ánh sáng / Crop"),
-            ("Ctrl + Shift + C / V", "Copy / Dán thông số chỉnh sáng nhanh sang ảnh khác (hoặc nhiều ảnh cùng lúc)"),
-            ("Space (ngoài Windows Explorer)", "Quick Look: Bật xem nhanh ảnh JPG/RAW đang chọn ngoài thư mục Windows"),
-            ("Space / Esc (Chế độ Viewer)", "Đóng nhanh cửa sổ Viewer và trả con trỏ về đúng Windows Explorer"),
-            ("Enter (Chế độ Viewer)", "Mở rộng ngay từ chế độ Viewer nhẹ sang giao diện Studio đầy đủ"),
-            ("Ctrl + C", "Copy ảnh hiện tại (kèm RAW màu máy & chỉnh sáng/Crop) vào Clipboard dán Zalo / Messenger"),
-            ("Ctrl + Q", "Thoát hoàn toàn ứng dụng (khi bật chạy nền khay hệ thống)"),
-            ("T", "Tag / bỏ tag ảnh"),
-            ("1 ... 5 , 0", "Chấm 1–5 sao, xóa sao"),
-            ("6  7  8  9  P", "Nhãn màu: Đỏ (6), Vàng (7), Xanh lá (8), Xanh dương (9), Tím (P)"),
-            ("C", "So sánh 2–4 ảnh đang chọn (đồng bộ zoom & pan)"),
-            ("I", "Bật / tắt ngăn thông tin EXIF bên phải"),
-            ("Delete", "Chuyển ảnh đang chọn vào Thùng rác (an toàn)"),
-            ("Ctrl + A / D", "Chọn tất cả / bỏ chọn"),
-            ("Ctrl + Shift + T", "Chọn tất cả ảnh đã tag"),
-            ("Ctrl + J", "Mở không gian Lọc Ảnh AI Studio (Nhóm trùng · 7 điểm · Approve Rejected · Học AI)"),
-            ("G  /  X  (Lưới chính & AI)", "Đánh dấu nhanh ảnh ✓ Giữ (G) hoặc ✕ Loại (X) — tự đồng bộ 2 chiều & ghi nhớ AI"),
-            ("F  /  Lăn chuột (Lọc AI)", "Bật/tắt khung Mặt·Mắt·Miệng (F) · Lăn chuột Zoom mượt quanh con trỏ · Kéo thả để pan"),
-            ("Ctrl + G", "Nhập ảnh từ thẻ nhớ"),
-            ("Ctrl + R / E", "Mở bằng Photoshop (Camera Raw) / Lightroom Classic"),
-            ("Ctrl + Shift + Y / M / R", "Copy / Di chuyển / Đổi tên hàng loạt"),
-            ("Ctrl + Shift + O", "Sắp xếp & đổi tên bộ ảnh nhiều máy"),
-            ("Ctrl + Shift + L", "Lọc ảnh theo số khách chọn (Zalo/Messenger)"),
-            ("Ctrl + Shift + S", "Xuất JPEG Siêu Nét Full-Res từ RAW thật"),
+        columns = [
+            [
+                ("TAB & ĐIỀU HƯỚNG", "#38bdf8", [
+                    ("Ctrl + N",        "Mở tab thư mục mới"),
+                    ("Ctrl + W",        "Đóng tab hiện tại"),
+                    ("Ctrl + Tab",      "Chuyển sang tab kế tiếp"),
+                    ("Chuột giữa / Ctrl+Click", "Mở thư mục bên trái ở tab mới"),
+                    ("Ctrl + L",        "Nhảy tới thanh địa chỉ"),
+                    ("Ctrl + Enter",    "Mở đường dẫn địa chỉ ở tab mới"),
+                    ("Alt + ← / → / ↑", "Quay lại / Tới / Lên thư mục cha"),
+                    ("←  →  ↑  ↓",      "Di chuyển ảnh (Shift chọn nhiều)"),
+                ]),
+                ("XEM ẢNH & QUICK LOOK", "#facc15", [
+                    ("Space / Enter",   "Mở ảnh lớn (Loupe) / Quay lại"),
+                    ("Esc / F11",       "Đóng ảnh lớn / Đổi toàn màn hình"),
+                    ("Z / Chuột giữa",  "Soi 1:1 (tự bật HQ RAW) ↔ Vừa khung"),
+                    ("H  /  M  /  K",   "Bật HQ RAW / Đổi màu / Báo nét"),
+                    ("C",               "So sánh đồng bộ 2–4 ảnh"),
+                    ("Ctrl + C",        "Copy ảnh dán Zalo / Messenger"),
+                    ("Space (Explorer)","Quick Look ảnh JPG/RAW ngoài Windows"),
+                ]),
+            ],
+            [
+                ("CHẤM CHỌN & LỌC ẢNH", "#4ade80", [
+                    ("T",               "Tag / bỏ tag ảnh"),
+                    ("1 .. 5 , 0",      "Chấm 1–5 sao, xóa sao"),
+                    ("6  7  8  9  P",   "Nhãn Đỏ / Vàng / Lá / Dương / Tím"),
+                    ("Lọc sao & màu",   "Chọn nhiều mức cùng lúc (như Bridge)"),
+                    ("I",               "Bật / tắt ngăn EXIF bên phải"),
+                    ("Nháy đúp mép bên","Đưa độ rộng thanh bên về mặc định"),
+                    ("Ctrl + A / D",    "Chọn tất cả / Bỏ chọn"),
+                    ("Ctrl + Shift + T","Chọn tất cả ảnh đã tag"),
+                    ("Delete",          "Chuyển ảnh chọn vào Thùng rác"),
+                ]),
+                ("CHỈNH NHANH & CROP (LR)", "#fb923c", [
+                    ("D",               "Mở / đóng bảng Chỉnh sáng nhanh"),
+                    ("R",               "Bật / tắt Crop & Xoay thẳng ảnh"),
+                    ("X (khi Crop)",    "Xoay khung Crop Ngang ↔ Đứng"),
+                    ("\\",              "So sánh ảnh gốc trước khi chỉnh"),
+                    ("Ctrl + Shift + C","Copy thông số chỉnh sáng"),
+                    ("Ctrl + Shift + V","Dán thông số sang ảnh khác"),
+                ]),
+            ],
+            [
+                ("LỌC ẢNH AI STUDIO", "#a78bfa", [
+                    ("Ctrl + J",        "Mở không gian Lọc Ảnh AI Studio"),
+                    ("G  /  X",         "Đánh dấu ✓ Giữ (G) hoặc ✕ Loại (X)"),
+                    ("F",               "Bật / tắt khung Mặt·Mắt·Miệng"),
+                    ("Lăn chuột",       "Zoom mượt quanh con trỏ"),
+                ]),
+                ("NHẬP, XUẤT & CÔNG CỤ", "#f472b6", [
+                    ("Ctrl + O",        "Mở thư mục ảnh"),
+                    ("Ctrl + G",        "Nhập ảnh từ thẻ nhớ"),
+                    ("Ctrl + E",        "Mở bằng Lightroom / Capture One"),
+                    ("Ctrl + R",        "Mở bằng Photoshop Camera Raw"),
+                    ("Ctrl + Shift + S","Xuất JPG Siêu Nét Full-Res"),
+                    ("Ctrl + Shift + L","Lọc ảnh theo số khách chọn (Zalo)"),
+                    ("Ctrl + Shift + O","Sắp xếp & đổi tên nhiều máy"),
+                    ("Ctrl + Shift + Y/M/R", "Copy / Di chuyển / Đổi tên loạt"),
+                    ("Ctrl + Q",        "Thoát hoàn toàn (khi chạy khay)"),
+                ]),
+            ],
         ]
 
-        tbl = QTableWidget(len(rows), 2)
-        tbl.horizontalHeader().setVisible(False)
-        tbl.verticalHeader().setVisible(False)
-        tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        tbl.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
-        for i, (k, desc) in enumerate(rows):
-            ik = QTableWidgetItem(f"  {k}  ")
-            ik.setFont(QFont("Cascadia Mono, Consolas, Courier New", 9, QFont.Weight.Bold))
-            ik.setForeground(QColor("#facc15"))
-            idsc = QTableWidgetItem(desc)
-            tbl.setItem(i, 0, ik)
-            tbl.setItem(i, 1, idsc)
-        lay.addWidget(tbl, 1)
+        cols_lay = QHBoxLayout()
+        cols_lay.setSpacing(10)
+
+        for col_groups in columns:
+            col_v = QVBoxLayout()
+            col_v.setSpacing(10)
+            for grp_title, accent_col, items_list in col_groups:
+                card = QFrame()
+                card.setObjectName("PanelCard")
+                cl = QVBoxLayout(card)
+                cl.setContentsMargins(11, 9, 11, 9)
+                cl.setSpacing(5)
+
+                lh = QLabel(grp_title)
+                lh.setStyleSheet(
+                    f"color: {accent_col}; font-size: 10.5px; font-weight: 800; "
+                    "letter-spacing: 0.7px; border: none; background: transparent; padding-bottom: 2px;"
+                )
+                cl.addWidget(lh)
+
+                grid = QGridLayout()
+                grid.setContentsMargins(0, 0, 0, 0)
+                grid.setHorizontalSpacing(8)
+                grid.setVerticalSpacing(4)
+                for r_i, (k_str, d_str) in enumerate(items_list):
+                    lk = QLabel(k_str)
+                    lk.setFont(QFont("Cascadia Mono, Consolas, Courier New", 8, QFont.Weight.Bold))
+                    lk.setStyleSheet(
+                        "background-color: rgba(148,163,184,0.12); color: #facc15; "
+                        "border: 1px solid rgba(148,163,184,0.22); border-radius: 4px; "
+                        "padding: 2px 6px;"
+                    )
+                    lk.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    ld = QLabel(d_str)
+                    ld.setWordWrap(True)
+                    ld.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none; background: transparent;")
+                    grid.addWidget(lk, r_i, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                    grid.addWidget(ld, r_i, 1, Qt.AlignmentFlag.AlignVCenter)
+                grid.setColumnStretch(1, 1)
+                cl.addLayout(grid)
+                col_v.addWidget(card)
+            col_v.addStretch()
+            cols_lay.addLayout(col_v, 1)
+
+        lay.addLayout(cols_lay, 1)
 
         foot = QHBoxLayout()
+        hint_l = QLabel("Mẹo: Mọi phím tắt tự động tạm dừng khi bạn đang gõ trong ô Tìm kiếm hoặc Thanh địa chỉ.")
+        hint_l.setStyleSheet("color: #64748b; font-size: 11px;")
+        foot.addWidget(hint_l)
         foot.addStretch()
         b = QPushButton("Đóng")
         b.setObjectName("AccentBtn")
@@ -1989,7 +2057,287 @@ class ShortcutsDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# 9. 1-Click In-App Auto-Updater Dialog (Synced with CNT Tilt v8.2)
+# 8B. In-App Bug Report & Screenshot Capture Dialog (Up to 3 Images, Ctrl+V & Drag-Drop)
+# ---------------------------------------------------------------------------
+
+class BugReportDialog(QDialog):
+    MAX_ATTACHMENTS = 3
+
+    def __init__(self, main_win, initial_shot: Optional[QPixmap] = None, parent=None):
+        super().__init__(parent)
+        self.main_win = main_win
+        self._attachments: List[Tuple[str, QImage]] = []
+        self.setWindowTitle(f"Báo lỗi & Chụp màn hình — CNT Pick v{reng.APP_VERSION_STR}")
+        self.resize(620, 520)
+        self.setAcceptDrops(True)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
+
+        lay.addLayout(_dialog_header("bug", "Báo lỗi & Góp ý ngay trong app (Chu Toàn Foto)", "#f87171"))
+
+        sub = QLabel(
+            "Mô tả ngắn lỗi bạn gặp, chụp nhanh màn hình app bằng 1 nút hoặc đính kèm tối đa 3 ảnh "
+            "(hỗ trợ dán Ctrl+V trực tiếp hoặc kéo thả ảnh vào cửa sổ này)."
+        )
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #94a3b8; font-size: 11.5px;")
+        lay.addWidget(sub)
+
+        self.txt_desc = QTextEdit()
+        self.txt_desc.setPlaceholderText(
+            "Ví dụ:\n- Thao tác bạn vừa làm là gì?\n- Lỗi xảy ra ở ảnh RAW hay JPG? Có thông báo gì hiện lên không?"
+        )
+        self.txt_desc.setMinimumHeight(110)
+        lay.addWidget(self.txt_desc, 1)
+
+        att_bar = QHBoxLayout()
+        att_bar.setSpacing(7)
+        self.lbl_att_cnt = QLabel("Ảnh đính kèm (0/3):")
+        self.lbl_att_cnt.setStyleSheet("font-weight: 700; font-size: 11.5px;")
+
+        b_cap = QPushButton(" Chụp màn hình app")
+        b_cap.setIcon(make_icon("camera", "#38bdf8", 14))
+        b_cap.clicked.connect(self._capture_app_window)
+
+        b_paste = QPushButton(" Dán ảnh (Ctrl+V)")
+        b_paste.setIcon(make_icon("paste", "#facc15", 14))
+        b_paste.clicked.connect(self._paste_from_clipboard)
+
+        b_add = QPushButton(" Chọn file ảnh...")
+        b_add.setIcon(make_icon("folder", "#cbd5e1", 14))
+        b_add.clicked.connect(self._browse_images)
+
+        att_bar.addWidget(self.lbl_att_cnt)
+        att_bar.addStretch()
+        att_bar.addWidget(b_cap)
+        att_bar.addWidget(b_paste)
+        att_bar.addWidget(b_add)
+        lay.addLayout(att_bar)
+
+        self.att_frame = QFrame()
+        self.att_frame.setObjectName("PanelCard")
+        self.att_frame.setFixedHeight(104)
+        self.att_lay = QHBoxLayout(self.att_frame)
+        self.att_lay.setContentsMargins(10, 8, 10, 8)
+        self.att_lay.setSpacing(10)
+        lay.addWidget(self.att_frame)
+
+        self.lbl_diag = QLabel(self._build_diag_summary(compact=True))
+        self.lbl_diag.setWordWrap(True)
+        self.lbl_diag.setFont(QFont("Cascadia Mono, Consolas, Courier New", 8))
+        self.lbl_diag.setStyleSheet("color: #64748b; padding: 2px 4px;")
+        lay.addWidget(self.lbl_diag)
+
+        foot = QHBoxLayout()
+        b_copy = QPushButton(" Copy nội dung báo lỗi")
+        b_copy.setIcon(make_icon("copy", "#cbd5e1", 14))
+        b_copy.clicked.connect(self._copy_report_text)
+
+        b_zip = QPushButton(" Lưu gói báo lỗi (.zip)")
+        b_zip.setIcon(make_icon("export", "#090c10", 14))
+        b_zip.setObjectName("GoldBtn")
+        b_zip.clicked.connect(self._export_bug_zip)
+
+        b_close = QPushButton("Đóng")
+        b_close.clicked.connect(self.accept)
+
+        foot.addWidget(b_copy)
+        foot.addWidget(b_zip)
+        foot.addStretch()
+        foot.addWidget(b_close)
+        lay.addLayout(foot)
+
+        QShortcut(QKeySequence("Ctrl+V"), self, self._on_ctrl_v)
+
+        if initial_shot is not None and not initial_shot.isNull():
+            self._add_image("screenshot_app.png", initial_shot.toImage())
+        else:
+            self._refresh_att_ui()
+
+    def _build_diag_summary(self, compact: bool = False) -> str:
+        rdy, tot = aic.count_ready_models()
+        tabs_n = len(getattr(self.main_win, "_tabs", []))
+        items_n = len(getattr(self.main_win, "items", []))
+        cur_dir = getattr(self.main_win, "current_folder", "") or "(Trống)"
+        if compact:
+            return (
+                f"Hệ thống tự đính kèm: CNT Pick v{reng.APP_VERSION_STR} · {platform.system()} {platform.release()} · "
+                f"rawpy={'OK' if reng.HAS_RAWPY else 'Thiếu'} · AI={rdy}/{tot} · Tabs={tabs_n} · Ảnh={items_n}"
+            )
+        return (
+            f"=== CNT PICK BUG REPORT ===\n"
+            f"Thời gian : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Phiên bản : CNT Pick v{reng.APP_VERSION_STR} (Frozen={getattr(sys, 'frozen', False)})\n"
+            f"Hệ điều hành: {platform.platform()}\n"
+            f"Python    : {sys.version.split()[0]}\n"
+            f"LibRaw    : {'Sẵn sàng' if reng.HAS_RAWPY else 'Chưa cài'}\n"
+            f"AI Local  : {rdy}/{tot} model (ONNXRuntime={'OK' if aic.is_onnxruntime_available() else 'Thiếu'})\n"
+            f"Thư mục   : {cur_dir} ({items_n} ảnh · {tabs_n} tab đang mở)\n"
+            f"Chế độ RAW: {self.main_win.settings.get('raw_quality_mode')} / {self.main_win.settings.get('raw_color_mode')}\n"
+            f"===========================\n\n"
+            f"Mô tả lỗi:\n{self.txt_desc.toPlainText().strip() or '(Chưa nhập mô tả)'}\n"
+        )
+
+    def _add_image(self, name: str, qimg: QImage):
+        if qimg.isNull():
+            return
+        if len(self._attachments) >= self.MAX_ATTACHMENTS:
+            QMessageBox.information(self, "Đã đủ 3 ảnh", "Chỉ đính kèm tối đa 3 ảnh — hãy xóa bớt 1 ảnh cũ trước.")
+            return
+        self._attachments.append((name, qimg))
+        self._refresh_att_ui()
+
+    def _remove_image(self, idx: int):
+        if 0 <= idx < len(self._attachments):
+            self._attachments.pop(idx)
+            self._refresh_att_ui()
+
+    def _refresh_att_ui(self):
+        while self.att_lay.count():
+            it = self.att_lay.takeAt(0)
+            w = it.widget()
+            if w:
+                w.deleteLater()
+        self.lbl_att_cnt.setText(f"Ảnh đính kèm ({len(self._attachments)}/{self.MAX_ATTACHMENTS}):")
+        if not self._attachments:
+            lb = QLabel("Chưa có ảnh nào — bấm [Chụp màn hình app], nhấn Ctrl+V để dán hoặc kéo thả ảnh vào đây")
+            lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lb.setStyleSheet("color: #64748b; font-size: 11px; border: none; background: transparent;")
+            self.att_lay.addWidget(lb, 1)
+            return
+
+        for idx, (nm, qi) in enumerate(self._attachments):
+            box = QFrame()
+            box.setStyleSheet("QFrame { background-color: #0b0d12; border: 1px solid #2d3548; border-radius: 6px; }")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(6, 5, 6, 5)
+            bl.setSpacing(6)
+
+            th = QLabel()
+            pm = QPixmap.fromImage(qi).scaled(82, 68, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            th.setPixmap(pm)
+            th.setStyleSheet("border: none; background: transparent;")
+
+            vc = QVBoxLayout()
+            vc.setSpacing(3)
+            short_n = nm if len(nm) <= 14 else nm[:12] + "…"
+            ln = QLabel(f"{short_n}\n{qi.width()}×{qi.height()}")
+            ln.setStyleSheet("color: #cbd5e1; font-size: 10px; border: none; background: transparent;")
+            b_rm = QPushButton("Xóa")
+            b_rm.setFixedHeight(22)
+            b_rm.setStyleSheet("padding: 1px 6px; font-size: 10px; color: #f87171;")
+            b_rm.clicked.connect(lambda checked=False, i=idx: self._remove_image(i))
+            vc.addWidget(ln)
+            vc.addWidget(b_rm)
+
+            bl.addWidget(th)
+            bl.addLayout(vc)
+            self.att_lay.addWidget(box)
+        self.att_lay.addStretch()
+
+    def _capture_app_window(self):
+        if len(self._attachments) >= self.MAX_ATTACHMENTS:
+            QMessageBox.information(self, "Đã đủ 3 ảnh", "Chỉ đính kèm tối đa 3 ảnh.")
+            return
+        self.hide()
+        QApplication.processEvents()
+        QTimer.singleShot(140, self._finish_capture)
+
+    def _finish_capture(self):
+        try:
+            pm = self.main_win.grab()
+            if not pm.isNull():
+                self._add_image(f"app_shot_{len(self._attachments)+1}.png", pm.toImage())
+        finally:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+
+    def _on_ctrl_v(self):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            qi = cb.image()
+            if not qi.isNull():
+                self._add_image(f"clipboard_{len(self._attachments)+1}.png", qi)
+                return
+        if self.txt_desc.hasFocus():
+            self.txt_desc.paste()
+
+    def _paste_from_clipboard(self):
+        cb = QApplication.clipboard()
+        if cb is None:
+            return
+        qi = cb.image()
+        if not qi.isNull():
+            self._add_image(f"clipboard_{len(self._attachments)+1}.png", qi)
+        else:
+            QMessageBox.information(self, "Clipboard trống", "Clipboard hiện không có ảnh nào để dán.")
+
+    def _browse_images(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Chọn ảnh chụp lỗi (tối đa 3 ảnh)", "", "Ảnh (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )
+        for fp in files:
+            if len(self._attachments) >= self.MAX_ATTACHMENTS:
+                break
+            qi = QImage(fp)
+            if not qi.isNull():
+                self._add_image(os.path.basename(fp), qi)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasImage():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        md = event.mimeData()
+        if md.hasImage():
+            qi = QImage(md.imageData())
+            if not qi.isNull():
+                self._add_image(f"dropped_{len(self._attachments)+1}.png", qi)
+                return
+        for url in md.urls():
+            fp = url.toLocalFile()
+            if fp and os.path.isfile(fp) and len(self._attachments) < self.MAX_ATTACHMENTS:
+                qi = QImage(fp)
+                if not qi.isNull():
+                    self._add_image(os.path.basename(fp), qi)
+
+    def _copy_report_text(self):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self._build_diag_summary(compact=False))
+            QMessageBox.information(self, "Đã copy", "Đã copy đầy đủ nội dung báo lỗi & thông số máy vào Clipboard!")
+
+    def _export_bug_zip(self):
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_dir = os.path.join(reng.get_app_data_dir(), "bug_reports")
+        os.makedirs(default_dir, exist_ok=True)
+        default_zip = os.path.join(default_dir, f"CNTPick_BugReport_{stamp}.zip")
+        out_zip, _ = QFileDialog.getSaveFileName(self, "Lưu gói báo lỗi (.zip)", default_zip, "ZIP Archive (*.zip)")
+        if not out_zip:
+            return
+        try:
+            with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("bug_report.txt", self._build_diag_summary(compact=False).encode("utf-8"))
+                for idx, (nm, qi) in enumerate(self._attachments, 1):
+                    tmp_png = os.path.join(default_dir, f"_tmp_att_{idx}.png")
+                    qi.save(tmp_png, "PNG")
+                    base = os.path.splitext(nm)[0]
+                    zf.write(tmp_png, arcname=f"image_{idx}_{base}.png")
+                    try:
+                        os.remove(tmp_png)
+                    except Exception:
+                        pass
+            QMessageBox.information(self, "Đã lưu gói báo lỗi", f"Đã lưu báo lỗi & {len(self._attachments)} ảnh tại:\n{out_zip}")
+            open_in_explorer(os.path.dirname(out_zip))
+        except Exception as exc:
+            QMessageBox.warning(self, "Lỗi lưu file", str(exc))
+
+
+# ---------------------------------------------------------------------------
+# 9. 1-Click Silent Zero-CMD Auto-Updater Dialog (TMV-Style Mandatory Restart at 100%)
 # ---------------------------------------------------------------------------
 
 class UpdateCheckThread(QThread):
@@ -2031,7 +2379,13 @@ class UpdateDownloadThread(QThread):
 
 
 class UpdateDialog(QDialog):
-    """1-Click In-App Auto-Updater Dialog for CNT Pick (GitHub Releases API or version.json)."""
+    """
+    1-Click Silent Zero-CMD Auto-Updater Dialog:
+      - Downloads new CNT Pick.exe with live speed & PE/SHA-256 verification.
+      - Once download reaches 100%, locks into TMV-style Mandatory Restart mode (no X/Esc bypass!)
+        with an immediate [Khởi động lại ngay] button + 3s countdown, then swaps the EXE silently
+        with ZERO CMD window and relaunches the updated CNT Pick automatically!
+    """
 
     def __init__(self, main_win, initial_info: Optional[Dict[str, Any]] = None, parent=None):
         super().__init__(parent)
@@ -2039,8 +2393,16 @@ class UpdateDialog(QDialog):
         self._info: Optional[Dict[str, Any]] = initial_info
         self._chk_thread: Optional[UpdateCheckThread] = None
         self._dl_thread: Optional[UpdateDownloadThread] = None
+        self._must_restart: bool = False
+        self._pending_exe_path: str = ""
+        self._restart_triggered: bool = False
+        self._restart_countdown: int = 3
+        self._restart_timer = QTimer(self)
+        self._restart_timer.setInterval(1000)
+        self._restart_timer.timeout.connect(self._on_restart_tick)
+
         self.setWindowTitle(f"Cập nhật — CNT Pick v{reng.APP_VERSION_STR}")
-        self.resize(590, 365)
+        self.resize(600, 385)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
@@ -2063,6 +2425,7 @@ class UpdateDialog(QDialog):
         t_main = QLabel(f"CNT Pick  (v{reng.APP_VERSION_STR})")
         t_main.setStyleSheet("color: #f8fafc; font-weight: 800; font-size: 14.5px; border: none; background: transparent;")
         self.lbl_state = QLabel("Bấm [Kiểm tra] để tìm phiên bản mới nhất.")
+        self.lbl_state.setWordWrap(True)
         self.lbl_state.setStyleSheet("color: #94a3b8; font-size: 11.5px; border: none; background: transparent;")
         vc.addWidget(t_main)
         vc.addWidget(self.lbl_state)
@@ -2073,6 +2436,23 @@ class UpdateDialog(QDialog):
         self.btn_recheck.clicked.connect(self._run_check)
         tl.addWidget(self.btn_recheck)
         lay.addWidget(top)
+
+        # Mandatory Restart Banner (shown at 100% download, TMV-style)
+        self.restart_banner = QFrame()
+        self.restart_banner.setVisible(False)
+        self.restart_banner.setStyleSheet(
+            "QFrame { background-color: rgba(16, 185, 129, 0.14); border: 1.5px solid #22c55e; border-radius: 8px; }"
+        )
+        rbl = QVBoxLayout(self.restart_banner)
+        rbl.setContentsMargins(12, 9, 12, 9)
+        rbl.setSpacing(3)
+        self.lbl_restart_notice = QLabel(
+            "✓ Đã tải xong 100%! Bắt buộc khởi động lại để hoàn tất cập nhật (cài ngầm, không bật cửa sổ CMD)."
+        )
+        self.lbl_restart_notice.setWordWrap(True)
+        self.lbl_restart_notice.setStyleSheet("color: #86efac; font-weight: 800; font-size: 12px; border: none; background: transparent;")
+        rbl.addWidget(self.lbl_restart_notice)
+        lay.addWidget(self.restart_banner)
 
         # Release Notes / Changelog Box
         lbl_notes = QLabel("NỘI DUNG BẢN CẬP NHẬT:")
@@ -2087,9 +2467,8 @@ class UpdateDialog(QDialog):
         )
         self.txt_notes.setPlainText(
             "• Dữ liệu Bộ Nhớ AI Studio (CNT_Pick_AI_Memory), 4 Model AI Local Offline, "
-            "preset và toàn bộ cài đặt của bạn được giữ nguyên 100% sau khi cập nhật.\n"
-            "• Khi có bản mới, bạn chỉ cần bấm [Cập nhật & Khởi động lại] — phần mềm tự tải, "
-            "kiểm tra an toàn và thay thế gọn trong 1 chạm."
+            "preset, tab đang mở và toàn bộ cài đặt của bạn được giữ nguyên 100% sau khi cập nhật.\n"
+            "• Khi tải xong 100%, phần mềm sẽ yêu cầu khởi động lại ngay và tự cập nhật ngầm (không hiện CMD)."
         )
         lay.addWidget(self.txt_notes, 1)
 
@@ -2111,18 +2490,18 @@ class UpdateDialog(QDialog):
         self.btn_cancel_dl.setVisible(False)
         self.btn_cancel_dl.clicked.connect(lambda: self._dl_thread.cancel() if self._dl_thread else None)
 
-        self.btn_apply = QPushButton(" Cập nhật & Khởi động lại")
+        self.btn_apply = QPushButton(" Cập nhật ngay")
         self.btn_apply.setObjectName("GoldBtn")
         self.btn_apply.setIcon(make_icon("update", "#090c10", 15))
         self.btn_apply.setEnabled(False)
-        self.btn_apply.clicked.connect(self._start_update_download)
+        self.btn_apply.clicked.connect(self._on_apply_or_restart_clicked)
 
-        btn_close = QPushButton("Đóng")
-        btn_close.clicked.connect(self.accept)
+        self.btn_close = QPushButton("Đóng")
+        self.btn_close.clicked.connect(self.accept)
 
         foot.addWidget(self.btn_cancel_dl)
         foot.addWidget(self.btn_apply)
-        foot.addWidget(btn_close)
+        foot.addWidget(self.btn_close)
         lay.addLayout(foot)
 
         if initial_info is not None:
@@ -2130,10 +2509,23 @@ class UpdateDialog(QDialog):
         elif self.main_win.get_update_url().strip():
             self._run_check()
 
+    def reject(self):
+        if self._must_restart:
+            return
+        super().reject()
+
+    def closeEvent(self, event):
+        if self._must_restart and not self._restart_triggered:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _run_check(self):
+        if self._must_restart:
+            return
         url = self.main_win.get_update_url().strip()
         if not url:
-            self.lbl_state.setText("Chưa có link nguồn cập nhật — hãy vào Cài đặt > Chung để điền link.")
+            self.lbl_state.setText("Chưa có link nguồn cập nhật — hãy vào Cài đặt > Hệ thống để điền link.")
             self.lbl_state.setStyleSheet("color: #fbbf24; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
             return
         if self._chk_thread and self._chk_thread.isRunning():
@@ -2167,7 +2559,7 @@ class UpdateDialog(QDialog):
         if info.get("has_update"):
             sz_mb = float(info.get("asset_size") or 0) / (1024.0 * 1024.0)
             sz_txt = f" (~{sz_mb:.1f} MB)" if sz_mb >= 1.0 else ""
-            self.lbl_state.setText(f"● Có bản mới v{latest}{sz_txt} — sẵn sàng cập nhật 1 chạm!")
+            self.lbl_state.setText(f"● Có bản mới v{latest}{sz_txt} — sẵn sàng cập nhật ngay!")
             self.lbl_state.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: 800; border: none; background: transparent;")
             self.btn_apply.setEnabled(bool(info.get("download_url")))
             self.btn_apply.setText(f" Cập nhật lên v{latest}")
@@ -2185,6 +2577,12 @@ class UpdateDialog(QDialog):
                 webbrowser.open(url)
             except Exception:
                 pass
+
+    def _on_apply_or_restart_clicked(self):
+        if self._must_restart:
+            self._execute_mandatory_restart()
+        else:
+            self._start_update_download()
 
     def _start_update_download(self):
         if not self._info or not self._info.get("download_url"):
@@ -2214,6 +2612,7 @@ class UpdateDialog(QDialog):
         self.pbar.setValue(0)
         self.btn_apply.setEnabled(False)
         self.btn_recheck.setEnabled(False)
+        self.btn_close.setEnabled(False)
         self.btn_cancel_dl.setVisible(True)
 
         self._dl_thread = UpdateDownloadThread(
@@ -2228,7 +2627,8 @@ class UpdateDialog(QDialog):
 
     def _on_dl_prog(self, done_b: int, tot_b: int, speed_mbs: float):
         if tot_b > 0:
-            self.pbar.setValue(int(done_b * 100 / tot_b))
+            pct = min(99, int(done_b * 100 / tot_b))
+            self.pbar.setValue(pct)
             self.pbar.setFormat(
                 f"Đang tải: {done_b/(1024*1024):.1f} / {tot_b/(1024*1024):.1f} MB  ({speed_mbs:.1f} MB/s)  %p%"
             )
@@ -2236,38 +2636,104 @@ class UpdateDialog(QDialog):
             self.pbar.setFormat(f"Đang tải: {done_b/(1024*1024):.1f} MB ({speed_mbs:.1f} MB/s)")
 
     def _on_dl_done(self, ok: bool, path_or_err: str):
-        self.pbar.setVisible(False)
         self.btn_cancel_dl.setVisible(False)
-        self.btn_recheck.setEnabled(True)
         if not ok:
+            self.pbar.setVisible(False)
+            self.btn_recheck.setEnabled(True)
+            self.btn_close.setEnabled(True)
             self.lbl_state.setText("⚠ " + path_or_err)
             self.lbl_state.setStyleSheet("color: #f87171; font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
             self.btn_apply.setEnabled(True)
             return
 
         if getattr(sys, "frozen", False) and (path_or_err.lower().endswith(".new") or path_or_err.lower().endswith(".exe")):
-            self.main_win.cfg_mgr.save(self.main_win.settings)
-            ok_swap, msg_swap = reng.launch_windows_exe_self_update(path_or_err)
-            if ok_swap:
-                self.lbl_state.setText("✓ Đang tự thay thế bản mới và khởi động lại...")
-                self.btn_apply.setEnabled(False)
-                self.btn_recheck.setEnabled(False)
-                self.accept()
-                if self.main_win is not None:
-                    if hasattr(self.main_win, "force_quit_app"):
-                        QTimer.singleShot(150, self.main_win.force_quit_app)
-                    else:
-                        QTimer.singleShot(150, self.main_win.close)
-                QTimer.singleShot(450, QApplication.instance().quit)
-                return
-            QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
-            open_in_explorer(os.path.dirname(path_or_err))
+            # Enter TMV-Style Mandatory Restart Mode at 100% — user MUST restart, cannot cancel/skip!
+            latest = str((self._info or {}).get("latest_version") or "")
+            self._must_restart = True
+            self._pending_exe_path = path_or_err
+            self._restart_countdown = 3
+
+            self.pbar.setVisible(True)
+            self.pbar.setValue(100)
+            self.pbar.setFormat("✓ Đã tải xong 100% — Sẵn sàng khởi động lại!")
+            self.pbar.setStyleSheet("QProgressBar::chunk { background-color: #22c55e; border-radius: 4px; }")
+
+            self.restart_banner.setVisible(True)
+            self.lbl_restart_notice.setText(
+                f"✓ Đã tải xong 100% bản v{latest}! Bắt buộc khởi động lại để hoàn tất cập nhật "
+                f"(tự động cài đặt ngầm — không bật cửa sổ CMD)."
+            )
+            self.lbl_state.setText(f"✓ Tải xong 100% bản v{latest} — Bắt buộc khởi động lại ứng dụng!")
+            self.lbl_state.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: 800; border: none; background: transparent;")
+
+            self.btn_recheck.setEnabled(False)
+            self.btn_close.setVisible(False)
+            self.btn_open_web.setVisible(False)
+            self.btn_apply.setEnabled(True)
+            self.btn_apply.setText(f" Khởi động lại ngay ({self._restart_countdown}s)")
+            self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+            self.show()
+            self._restart_timer.start()
         else:
+            self.pbar.setVisible(False)
+            self.btn_recheck.setEnabled(True)
+            self.btn_close.setEnabled(True)
             QMessageBox.information(
                 self,
                 "Đã tải xong bản cập nhật",
                 f"Đã tải bản mới về:\n{path_or_err}\n\n"
-                "(Khi chạy từ bản đóng gói CNT Pick.exe, phần mềm sẽ tự thay thế và khởi động lại hoàn toàn tự động!)",
+                "(Khi chạy từ bản đóng gói CNT Pick.exe, phần mềm sẽ bắt buộc khởi động lại và tự thay thế ngầm không hiện CMD!)",
             )
             open_in_explorer(os.path.dirname(path_or_err))
             self.accept()
+
+    def _on_restart_tick(self):
+        if self._restart_triggered:
+            self._restart_timer.stop()
+            return
+        self._restart_countdown -= 1
+        if self._restart_countdown <= 0:
+            self._restart_timer.stop()
+            self._execute_mandatory_restart()
+        else:
+            self.btn_apply.setText(f" Khởi động lại ngay ({self._restart_countdown}s)")
+
+    def _execute_mandatory_restart(self):
+        if self._restart_triggered:
+            return
+        self._restart_triggered = True
+        self._restart_timer.stop()
+        self.btn_apply.setEnabled(False)
+        self.btn_apply.setText(" Đang khởi động lại...")
+
+        if self.main_win is not None:
+            if hasattr(self.main_win, "_save_tabs_to_settings"):
+                self.main_win._save_tabs_to_settings()
+            else:
+                self.main_win.cfg_mgr.save(self.main_win.settings)
+
+        target_ver = str((self._info or {}).get("latest_version") or "")
+        ok_swap, msg_swap = reng.launch_windows_exe_self_update(self._pending_exe_path, target_version=target_ver)
+        if not ok_swap:
+            self._restart_triggered = False
+            self._must_restart = False
+            self.btn_close.setVisible(True)
+            self.btn_close.setEnabled(True)
+            self.btn_apply.setEnabled(True)
+            self.btn_apply.setText(" Thử khởi động lại")
+            QMessageBox.warning(self, "Không thể tự thay file", msg_swap)
+            open_in_explorer(os.path.dirname(self._pending_exe_path))
+            return
+
+        self.lbl_state.setText("✓ Đang đóng bản cũ và mở bản mới (không hiện CMD)...")
+        QApplication.processEvents()
+        self._must_restart = False
+        self.accept()
+        if self.main_win is not None:
+            if hasattr(self.main_win, "shutdown_for_update"):
+                QTimer.singleShot(80, self.main_win.shutdown_for_update)
+            elif hasattr(self.main_win, "force_quit_app"):
+                QTimer.singleShot(80, self.main_win.force_quit_app)
+            else:
+                QTimer.singleShot(80, self.main_win.close)
+        QTimer.singleShot(380, lambda: os._exit(0))

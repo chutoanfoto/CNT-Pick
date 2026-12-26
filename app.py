@@ -18,13 +18,113 @@ V3.1 Upgrades:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+def _clean_pyi_env_early() -> Dict[str, str]:
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith("_PYI_") or k.startswith("_MEI") or k in ("TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(k, None)
+    return env
+
+
+def _handle_early_self_update_cli() -> None:
+    """
+    Runs BEFORE importing Qt/OpenCV/rawpy when CNT Pick.exe.new is invoked with:
+      --apply-self-update <old_pid> <target_exe_path>
+    Because CNT Pick.exe is a Win32 GUI-subsystem binary (--windowed), Windows NEVER opens
+    any CMD or terminal window!
+    """
+    if "--apply-self-update" not in sys.argv:
+        return
+    try:
+        idx = sys.argv.index("--apply-self-update")
+        old_pid = int(sys.argv[idx + 1])
+        target_exe = os.path.abspath(sys.argv[idx + 2])
+    except Exception:
+        os._exit(1)
+
+    cur_new_exe = os.path.abspath(sys.executable)
+    bak_exe = target_exe + ".bak"
+
+    # 1. Wait cleanly for old PID to exit via native Win32 API (0 child processes, 0 console!)
+    if sys.platform.startswith("win") and old_pid > 0:
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            PROCESS_TERMINATE = 0x0001
+            h_proc = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, old_pid)
+            if h_proc:
+                WAIT_OBJECT_0 = 0x00000000
+                rc = ctypes.windll.kernel32.WaitForSingleObject(h_proc, 7000)
+                if rc != WAIT_OBJECT_0:
+                    ctypes.windll.kernel32.TerminateProcess(h_proc, 0)
+                    ctypes.windll.kernel32.WaitForSingleObject(h_proc, 2500)
+                ctypes.windll.kernel32.CloseHandle(h_proc)
+        except Exception:
+            time.sleep(1.5)
+    time.sleep(0.35)
+
+    # 2. Atomically replace target_exe with cur_new_exe (with .bak rollback safety)
+    replaced = False
+    for _ in range(30):
+        try:
+            if os.path.exists(bak_exe):
+                try:
+                    os.remove(bak_exe)
+                except Exception:
+                    pass
+            if os.path.exists(target_exe):
+                os.replace(target_exe, bak_exe)
+            shutil.copy2(cur_new_exe, target_exe)
+            if os.path.isfile(target_exe) and os.path.getsize(target_exe) >= 1_000_000:
+                replaced = True
+                break
+        except Exception:
+            time.sleep(0.30)
+
+    if not replaced:
+        if (not os.path.exists(target_exe)) and os.path.exists(bak_exe):
+            try:
+                os.replace(bak_exe, target_exe)
+            except Exception:
+                pass
+    else:
+        try:
+            if os.path.exists(bak_exe):
+                os.remove(bak_exe)
+        except Exception:
+            pass
+
+    # 3. Relaunch updated CNT Pick.exe cleanly & tell it to delete the temporary .new file
+    try:
+        relaunch_exe = target_exe if os.path.isfile(target_exe) else cur_new_exe
+        args = [relaunch_exe]
+        if replaced and os.path.normcase(cur_new_exe) != os.path.normcase(relaunch_exe):
+            args.extend(["--cleanup-update", cur_new_exe])
+        subprocess.Popen(
+            args,
+            env=_clean_pyi_env_early(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    os._exit(0)
+
+
+_handle_early_self_update_cli()
 
 import cv2
 import numpy as np
@@ -60,6 +160,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon,
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -76,7 +177,9 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QSplitterHandle,
     QStackedWidget,
+    QTabBar,
     QStatusBar,
     QStyledItemDelegate,
     QStyle,
@@ -175,6 +278,63 @@ def build_stylesheet(theme_key: str, accent: str) -> str:
     QFrame#TopToolbar {{
         background-color: {p['bar']};
         border-bottom: 1px solid {p['border']};
+    }}
+    QFrame#TabBarStrip {{
+        background-color: {p['bar']};
+        border-bottom: 1px solid {p['border']};
+    }}
+    QTabBar#FolderTabBar {{
+        background: transparent;
+        border: none;
+    }}
+    QTabBar#FolderTabBar::tab {{
+        background-color: {p['surf']};
+        color: {p['muted']};
+        border: 1px solid {p['border']};
+        border-bottom: none;
+        border-top-left-radius: 7px;
+        border-top-right-radius: 7px;
+        padding: 4px 10px 4px 11px;
+        margin-right: 3px;
+        min-width: 96px;
+        max-width: 210px;
+        font-size: 11.2px;
+        font-weight: 600;
+    }}
+    QTabBar#FolderTabBar::tab:hover {{
+        background-color: {p['card']};
+        color: {p['text']};
+    }}
+    QTabBar#FolderTabBar::tab:selected {{
+        background-color: {p['sub']};
+        color: {p['text']};
+        border-color: {p['border_hi']};
+        border-top: 2px solid {accent};
+        font-weight: 700;
+    }}
+    QFrame#AddressBar {{
+        background-color: {p['sub']};
+        border-bottom: 1px solid {p['border']};
+    }}
+    QPushButton[starChip="true"] {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        padding: 1px 5px;
+        min-height: 16px;
+        color: {p['muted']};
+        font-family: "Cascadia Mono", "Consolas", monospace;
+        font-size: 10.6px;
+        font-weight: 700;
+    }}
+    QPushButton[starChip="true"]:hover {{
+        background-color: {p['card']};
+        color: {p['text']};
+    }}
+    QPushButton[starChip="true"]:checked {{
+        background-color: rgba(250, 204, 21, 0.20);
+        border: 1px solid #facc15;
+        color: #facc15;
     }}
     QFrame#FilterBar {{
         background-color: {p['sub']};
@@ -517,9 +677,95 @@ def build_stylesheet(theme_key: str, accent: str) -> str:
     """
 
 
+@dataclass
+class FolderTabState:
+    folder: str = ""
+    items: List[reng.PhotoItem] = field(default_factory=list)
+    ai_metrics_cache: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    current_stem: str = ""
+    scroll_y: int = 0
+    back_history: List[str] = field(default_factory=list)
+    forward_history: List[str] = field(default_factory=list)
+
+
+class StudioSplitterHandle(QSplitterHandle):
+    """Splitter handle that resets sidebar width to default when double-clicked."""
+    def mouseDoubleClickEvent(self, event):
+        sp = self.splitter()
+        if isinstance(sp, StudioSplitter):
+            for idx in range(sp.count()):
+                if sp.handle(idx) is self:
+                    sp.handleDoubleClicked.emit(idx)
+                    break
+        super().mouseDoubleClickEvent(event)
+
+
+class StudioSplitter(QSplitter):
+    handleDoubleClicked = Signal(int)
+
+    def createHandle(self):
+        return StudioSplitterHandle(self.orientation(), self)
+
+
+class SidebarNavButton(QPushButton):
+    """Sidebar folder button supporting Left-click (current tab) & Middle/Ctrl-click (new tab!)."""
+    clicked_open = Signal(str)
+    clicked_new_tab = Signal(str)
+
+    def __init__(self, text: str, path: str, parent=None):
+        super().__init__(text, parent)
+        self._nav_path = path
+        self.setProperty("sideItem", True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(f"{path}\n(Nhấp giữa hoặc Ctrl+Click để mở ở tab mới)")
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.clicked_new_tab.emit(self._nav_path)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.clicked_new_tab.emit(self._nav_path)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class AddressLineEdit(QLineEdit):
+    """Explorer/Chrome-grade Address Bar: Enter = current tab, Ctrl+Enter = new tab, Esc = revert."""
+    navigate_requested = Signal(str, bool)
+    escape_requested = Signal()
+
+    def keyPressEvent(self, event):
+        k = event.key()
+        if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            new_tab = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            self.navigate_requested.emit(self.text(), new_tab)
+            event.accept()
+            return
+        if k == Qt.Key.Key_Escape:
+            self.escape_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class FolderTabBar(QTabBar):
+    """Chrome-style folder tab bar: supports drag-reorder & middle-click to close tab."""
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            idx = self.tabAt(event.position().toPoint())
+            if idx >= 0:
+                self.tabCloseRequested.emit(idx)
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+
 class FolderTreeRow(QWidget):
     """TMV-style folder tree row with crisp anti-aliased L-connector elbows & count pill badge!"""
     clicked = Signal(str)
+    clicked_new_tab = Signal(str)
 
     def __init__(self, depth: int, name: str, full_path: str, is_leaf: bool = False, count: int = 0, accent: str = "#3b82f6", parent=None):
         super().__init__(parent)
@@ -546,8 +792,15 @@ class FolderTreeRow(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.clicked_new_tab.emit(self.full_path)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.full_path)
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.clicked_new_tab.emit(self.full_path)
+            else:
+                self.clicked.emit(self.full_path)
         super().mousePressEvent(event)
 
     def paintEvent(self, event):
@@ -1591,6 +1844,19 @@ class MainWindow(QMainWindow):
         self.current_index: int = -1
         self.ai_metrics_cache: Dict[int, Dict[str, Any]] = {}
         self._tag_filter = "all"
+        self._selected_stars: Set[int] = set()
+        self._selected_colors: Set[str] = set()
+
+        # Chrome-style Folder Tabs + Per-Tab History
+        self._tabs: List[FolderTabState] = []
+        self._active_tab_idx: int = -1
+        self._switching_tabs: bool = False
+
+        # Fullscreen Loupe & Resizable Sidebar State
+        self._loupe_in_fullscreen: bool = False
+        self._pre_loupe_was_maximized: bool = False
+        self._left_sidebar_width: int = max(160, min(460, int(self.settings.get("left_sidebar_width", 225))))
+        self._right_drawer_width: int = max(210, min(460, int(self.settings.get("right_drawer_width", 272))))
 
         self._viewer_mode: bool = bool(viewer_startup)
         self._viewer_fast_loaded: bool = False
@@ -1671,7 +1937,7 @@ class MainWindow(QMainWindow):
         Sets FocusPolicy.NoFocus on EVERY non-text control (buttons, dropdowns, sliders, splitters,
         splitter handles, frames, labels, status bar). Clicking any of them NEVER steals keyboard focus!
         """
-        for cls in (QPushButton, QComboBox, QSlider, QFrame, QLabel, QStatusBar, QSplitter):
+        for cls in (QPushButton, QCheckBox, QComboBox, QSlider, QFrame, QLabel, QStatusBar, QSplitter, QTabBar):
             for w in self.findChildren(cls):
                 w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
@@ -1892,6 +2158,14 @@ class MainWindow(QMainWindow):
         b_ref.clicked.connect(self.reload_current_folder)
         tl.addWidget(b_ref)
 
+        b_bug = QPushButton()
+        b_bug.setProperty("iconOnly", True)
+        b_bug.setFixedSize(31, 31)
+        b_bug.setIcon(make_icon("bug", "#f87171", 16))
+        b_bug.setToolTip("Báo lỗi & Chụp màn hình ngay trong app (đính kèm tối đa 3 ảnh)")
+        b_bug.clicked.connect(self.open_bug_report_dialog)
+        tl.addWidget(b_bug)
+
         b_set = QPushButton()
         b_set.setProperty("iconOnly", True)
         b_set.setFixedSize(31, 31)
@@ -1952,28 +2226,76 @@ class MainWindow(QMainWindow):
         self.cmb_ai.currentIndexChanged.connect(lambda _: self._apply_filters())
         fl.addWidget(self.cmb_ai)
 
-        self.cmb_star = QComboBox()
-        self.cmb_star.setFixedHeight(28)
-        self.cmb_star.setMinimumWidth(94)
-        self.cmb_star.addItem("★ Tất cả", "all")
-        self.cmb_star.addItem("≥ 1★", "1")
-        self.cmb_star.addItem("≥ 2★", "2")
-        self.cmb_star.addItem("≥ 3★", "3")
-        self.cmb_star.addItem("≥ 4★", "4")
-        self.cmb_star.addItem("5★", "5")
-        self.cmb_star.addItem("Chưa sao", "0")
-        self.cmb_star.currentIndexChanged.connect(lambda _: self._apply_filters())
-        fl.addWidget(self.cmb_star)
+        # Multi-Select Star Filter (Photo Mechanic / Bridge style: checkbox pause + 0★ 1 2 3 4 5★)
+        star_box = QFrame()
+        star_box.setFixedHeight(28)
+        star_box.setStyleSheet("background-color: rgba(128,128,128,0.11); border-radius: 6px;")
+        stl = QHBoxLayout(star_box)
+        stl.setContentsMargins(4, 2, 4, 2)
+        stl.setSpacing(2)
 
-        self.cmb_color = QComboBox()
-        self.cmb_color.setFixedHeight(28)
-        self.cmb_color.setMinimumWidth(100)
-        self.cmb_color.addItem("Nhãn màu", "all")
-        for ck, (cn, _, _) in reng.COLOR_LABELS.items():
-            self.cmb_color.addItem(f"● {cn}", ck)
-        self.cmb_color.addItem("Không nhãn", "none")
-        self.cmb_color.currentIndexChanged.connect(lambda _: self._apply_filters())
-        fl.addWidget(self.cmb_color)
+        self.chk_star_filter = QCheckBox()
+        self.chk_star_filter.setChecked(False)
+        self.chk_star_filter.setToolTip("Bật / tạm tắt lọc theo sao (vẫn giữ các mức sao bạn đã chọn)")
+        self.chk_star_filter.setStyleSheet("QCheckBox { padding: 0px 2px; spacing: 0px; } QCheckBox::indicator { width: 14px; height: 14px; }")
+        self.chk_star_filter.toggled.connect(lambda _: self._on_star_filter_toggled())
+        stl.addWidget(self.chk_star_filter)
+
+        self._star_btns: Dict[int, QPushButton] = {}
+        for st_val, st_lbl in ((0, "0★"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5★")):
+            bs = QPushButton(st_lbl)
+            bs.setProperty("starChip", True)
+            bs.setCheckable(True)
+            bs.setFixedHeight(22)
+            bs.setToolTip(f"Lọc ảnh {st_val} sao (bấm chọn nhiều mức cùng lúc, vd: 4 và 5★)")
+            bs.clicked.connect(lambda checked=False, v=st_val: self._toggle_star_level(v, checked))
+            self._star_btns[st_val] = bs
+            stl.addWidget(bs)
+        fl.addWidget(star_box)
+
+        # Multi-Select Color Label Filter (checkbox pause + 5 color swatches + None)
+        col_box = QFrame()
+        col_box.setFixedHeight(28)
+        col_box.setStyleSheet("background-color: rgba(128,128,128,0.11); border-radius: 6px;")
+        cl_lay = QHBoxLayout(col_box)
+        cl_lay.setContentsMargins(4, 2, 5, 2)
+        cl_lay.setSpacing(3)
+
+        self.chk_color_filter = QCheckBox()
+        self.chk_color_filter.setChecked(False)
+        self.chk_color_filter.setToolTip("Bật / tạm tắt lọc theo nhãn màu (vẫn giữ các màu bạn đã chọn)")
+        self.chk_color_filter.setStyleSheet("QCheckBox { padding: 0px 2px; spacing: 0px; } QCheckBox::indicator { width: 14px; height: 14px; }")
+        self.chk_color_filter.toggled.connect(lambda _: self._on_color_filter_toggled())
+        cl_lay.addWidget(self.chk_color_filter)
+
+        self._color_btns: Dict[str, QPushButton] = {}
+        for ck, (cn, _, chex) in reng.COLOR_LABELS.items():
+            bc = QPushButton()
+            bc.setCheckable(True)
+            bc.setFixedSize(18, 18)
+            bc.setToolTip(f"Lọc nhãn {cn} (bấm chọn nhiều màu cùng lúc)")
+            bc.setStyleSheet(
+                f"QPushButton {{ background-color: {chex}; border-radius: 9px; border: 1.5px solid rgba(0,0,0,0.45); padding: 0px; min-height: 0px; }}"
+                f"QPushButton:hover {{ border: 2px solid #cbd5e1; }}"
+                f"QPushButton:checked {{ border: 2.5px solid #ffffff; }}"
+            )
+            bc.clicked.connect(lambda checked=False, k=ck: self._toggle_color_level(k, checked))
+            self._color_btns[ck] = bc
+            cl_lay.addWidget(bc)
+
+        bc_none = QPushButton("∅")
+        bc_none.setCheckable(True)
+        bc_none.setFixedSize(20, 20)
+        bc_none.setToolTip("Lọc ảnh không có nhãn màu")
+        bc_none.setStyleSheet(
+            "QPushButton { background: transparent; color: #94a3b8; border: 1px solid #334155; border-radius: 10px; padding: 0px; min-height: 0px; font-size: 10px; font-weight: 700; }"
+            "QPushButton:hover { border-color: #94a3b8; color: #ffffff; }"
+            "QPushButton:checked { background-color: #475569; border: 2px solid #ffffff; color: #ffffff; }"
+        )
+        bc_none.clicked.connect(lambda checked=False: self._toggle_color_level("none", checked))
+        self._color_btns["none"] = bc_none
+        cl_lay.addWidget(bc_none)
+        fl.addWidget(col_box)
 
         self.cmb_ftype = QComboBox()
         self.cmb_ftype.setFixedHeight(28)
@@ -2033,23 +2355,111 @@ class MainWindow(QMainWindow):
         self.btn_info.toggled.connect(self._on_info_drawer_toggled)
         fl.addWidget(self.btn_info)
 
+        # ============== CHROME-STYLE FOLDER TAB BAR (34px) ==============
+        self.tab_bar_frame = QFrame()
+        self.tab_bar_frame.setObjectName("TabBarStrip")
+        self.tab_bar_frame.setFixedHeight(34)
+        tbf_lay = QHBoxLayout(self.tab_bar_frame)
+        tbf_lay.setContentsMargins(8, 4, 8, 0)
+        tbf_lay.setSpacing(4)
+
+        self.folder_tab_bar = FolderTabBar()
+        self.folder_tab_bar.setObjectName("FolderTabBar")
+        self.folder_tab_bar.setMovable(True)
+        self.folder_tab_bar.setTabsClosable(True)
+        self.folder_tab_bar.setExpanding(False)
+        self.folder_tab_bar.setDrawBase(False)
+        self.folder_tab_bar.setDocumentMode(True)
+        self.folder_tab_bar.setUsesScrollButtons(True)
+        self.folder_tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.folder_tab_bar.currentChanged.connect(self._on_tab_bar_changed)
+        self.folder_tab_bar.tabCloseRequested.connect(self.close_tab)
+        self.folder_tab_bar.tabMoved.connect(self._on_tab_moved)
+
+        self.btn_new_tab = QPushButton()
+        self.btn_new_tab.setProperty("iconOnly", True)
+        self.btn_new_tab.setFixedSize(26, 26)
+        self.btn_new_tab.setIcon(make_icon("plus", "#cbd5e1", 14))
+        self.btn_new_tab.setToolTip("Mở thêm tab thư mục mới (Ctrl+N)")
+        self.btn_new_tab.clicked.connect(self.open_new_tab_dialog)
+
+        tbf_lay.addWidget(self.folder_tab_bar, 0)
+        tbf_lay.addWidget(self.btn_new_tab)
+        tbf_lay.addStretch(1)
+
+        # ============== EXPLORER-STYLE ADDRESS & NAVIGATION BAR (34px) ==============
+        self.address_bar_frame = QFrame()
+        self.address_bar_frame.setObjectName("AddressBar")
+        self.address_bar_frame.setFixedHeight(34)
+        ab_lay = QHBoxLayout(self.address_bar_frame)
+        ab_lay.setContentsMargins(10, 3, 10, 3)
+        ab_lay.setSpacing(4)
+
+        self.btn_nav_back = QPushButton()
+        self.btn_nav_back.setProperty("iconOnly", True)
+        self.btn_nav_back.setFixedSize(26, 26)
+        self.btn_nav_back.setIcon(make_icon("back", "#cbd5e1", 14))
+        self.btn_nav_back.setToolTip("Quay lại thư mục trước (Alt+←)")
+        self.btn_nav_back.setEnabled(False)
+        self.btn_nav_back.clicked.connect(lambda: self._navigate_history(-1))
+
+        self.btn_nav_fwd = QPushButton()
+        self.btn_nav_fwd.setProperty("iconOnly", True)
+        self.btn_nav_fwd.setFixedSize(26, 26)
+        self.btn_nav_fwd.setIcon(make_icon("forward", "#cbd5e1", 14))
+        self.btn_nav_fwd.setToolTip("Đi tới thư mục sau (Alt+→)")
+        self.btn_nav_fwd.setEnabled(False)
+        self.btn_nav_fwd.clicked.connect(lambda: self._navigate_history(1))
+
+        self.btn_nav_up = QPushButton()
+        self.btn_nav_up.setProperty("iconOnly", True)
+        self.btn_nav_up.setFixedSize(26, 26)
+        self.btn_nav_up.setIcon(make_icon("up_dir", "#cbd5e1", 14))
+        self.btn_nav_up.setToolTip("Lên thư mục cha (Alt+↑)")
+        self.btn_nav_up.setEnabled(False)
+        self.btn_nav_up.clicked.connect(self._go_parent_folder)
+
+        self.txt_address = AddressLineEdit()
+        self.txt_address.setFixedHeight(26)
+        self.txt_address.setFont(mono_font(8.2, QFont.Weight.Normal))
+        self.txt_address.setPlaceholderText(r'Dán đường dẫn thư mục (vd: "E:\2026\T11") rồi nhấn Enter · Ctrl+Enter mở tab mới · Ctrl+L nhảy tới đây')
+        self.txt_address.navigate_requested.connect(self._on_address_submitted)
+        self.txt_address.escape_requested.connect(self._revert_address_and_focus)
+
+        self.btn_addr_go = QPushButton("Đi")
+        self.btn_addr_go.setFixedHeight(26)
+        self.btn_addr_go.setStyleSheet("padding: 2px 10px; font-size: 11px;")
+        self.btn_addr_go.setToolTip("Vào đường dẫn thư mục hiện tại (Enter) · Giữ Ctrl để mở ở tab mới")
+        self.btn_addr_go.clicked.connect(lambda: self._on_address_submitted(self.txt_address.text(), False))
+
+        ab_lay.addWidget(self.btn_nav_back)
+        ab_lay.addWidget(self.btn_nav_fwd)
+        ab_lay.addWidget(self.btn_nav_up)
+        ab_lay.addSpacing(4)
+        ab_lay.addWidget(self.txt_address, 1)
+        ab_lay.addWidget(self.btn_addr_go)
+
         # ============== MAIN WORKSPACE STACK (0 = Grid/Loupe | 1 = AI Photo Studio) ==============
         self.main_workspace_stack = QStackedWidget()
         grid_ws_page = QWidget()
         grid_ws_lay = QVBoxLayout(grid_ws_page)
         grid_ws_lay.setContentsMargins(0, 0, 0, 0)
         grid_ws_lay.setSpacing(0)
+        grid_ws_lay.addWidget(self.tab_bar_frame)
+        grid_ws_lay.addWidget(self.address_bar_frame)
         grid_ws_lay.addWidget(fb)
 
-        # ============== MAIN SPLITTER ==============
-        self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setHandleWidth(2)
+        # ============== MAIN SPLITTER (Resizable Left/Right Sidebars + Double-Click Reset!) ==============
+        self.splitter = StudioSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setHandleWidth(5)
+        self.splitter.splitterMoved.connect(self._on_splitter_moved)
+        self.splitter.handleDoubleClicked.connect(self._on_splitter_handle_dblclick)
 
         # ---- Left Sidebar ----
         self.left_sidebar = QFrame()
         self.left_sidebar.setObjectName("LeftSidebar")
-        self.left_sidebar.setMinimumWidth(205)
-        self.left_sidebar.setMaximumWidth(265)
+        self.left_sidebar.setMinimumWidth(160)
+        self.left_sidebar.setMaximumWidth(460)
         sl_lay = QVBoxLayout(self.left_sidebar)
         sl_lay.setContentsMargins(10, 12, 10, 10)
         sl_lay.setSpacing(8)
@@ -2162,9 +2572,10 @@ class MainWindow(QMainWindow):
         lbl_lay.setContentsMargins(12, 5, 12, 5)
         lbl_lay.setSpacing(7)
 
-        b_back = QPushButton(" Về lưới (Esc)")
+        b_back = QPushButton(" Quay lại (Esc)")
         b_back.setFixedHeight(30)
         b_back.setIcon(make_icon("back", "#cbd5e1", 14))
+        b_back.setToolTip("Quay lại lưới ảnh (Esc)")
         b_back.clicked.connect(self.close_loupe_or_compare)
         self.btn_loupe_back = b_back
 
@@ -2237,6 +2648,14 @@ class MainWindow(QMainWindow):
         self.btn_loupe_copy_img.setToolTip("Copy thẳng ảnh hiện tại vào Clipboard để dán vào Zalo / Messenger [Ctrl+C]")
         self.btn_loupe_copy_img.clicked.connect(self.copy_current_image_to_clipboard)
 
+        self.btn_loupe_fs = QPushButton()
+        self.btn_loupe_fs.setProperty("iconOnly", True)
+        self.btn_loupe_fs.setCheckable(True)
+        self.btn_loupe_fs.setFixedSize(30, 30)
+        self.btn_loupe_fs.setIcon(make_icon("fullscreen", "#cbd5e1", 15))
+        self.btn_loupe_fs.setToolTip("Bật / tắt xem toàn màn hình ẩn thanh tiêu đề (F11)")
+        self.btn_loupe_fs.clicked.connect(self.toggle_loupe_fullscreen)
+
         b_l_exp = QPushButton(" Xuất JPG Nét")
         b_l_exp.setFixedHeight(30)
         b_l_exp.setIcon(make_icon("export", "#090c10", 14))
@@ -2265,6 +2684,7 @@ class MainWindow(QMainWindow):
         lbl_lay.addWidget(self.btn_loupe_crop)
         lbl_lay.addWidget(self.btn_loupe_copy_img)
         lbl_lay.addWidget(b_l_exp)
+        lbl_lay.addWidget(self.btn_loupe_fs)
         lbl_lay.addWidget(self.btn_v_open_studio)
         lpl.addWidget(loupe_bar)
 
@@ -2302,14 +2722,77 @@ class MainWindow(QMainWindow):
         self.cmp_grid.setSpacing(4)
         cml.addWidget(self.cmp_grid_host, 1)
 
+        # Page 3: Welcome / Home Page (shown when all tabs are closed or on fresh launch)
+        home_page = QWidget()
+        hpl = QVBoxLayout(home_page)
+        hpl.setContentsMargins(36, 36, 36, 36)
+        hpl.setSpacing(14)
+        hpl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        home_card = QFrame()
+        home_card.setObjectName("PanelCard")
+        home_card.setMaximumWidth(540)
+        hcl = QVBoxLayout(home_card)
+        hcl.setContentsMargins(32, 28, 32, 26)
+        hcl.setSpacing(12)
+        hcl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        h_ico = QLabel()
+        h_ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h_ico.setPixmap(make_icon("logo", "#ffffff", 54).pixmap(54, 54))
+        h_ico.setStyleSheet("border: none; background: transparent;")
+        hcl.addWidget(h_ico)
+
+        h_title = QLabel(f"CNT Pick v{reng.APP_VERSION_STR} — Chu Toàn Foto Studio")
+        h_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h_title.setStyleSheet("font-size: 16px; font-weight: 800; border: none; background: transparent;")
+        hcl.addWidget(h_title)
+
+        h_sub = QLabel(
+            "Kéo thả thư mục ảnh RAW/JPG vào đây, dán đường dẫn lên Thanh địa chỉ (Ctrl+L), "
+            "hoặc bấm nút bên dưới để mở thư mục ảnh đầu tiên."
+        )
+        h_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h_sub.setWordWrap(True)
+        h_sub.setStyleSheet("color: #94a3b8; font-size: 12px; border: none; background: transparent;")
+        hcl.addWidget(h_sub)
+
+        h_btns = QHBoxLayout()
+        h_btns.setSpacing(10)
+        b_h_open = QPushButton(" Mở thư mục ảnh (Ctrl+O)")
+        b_h_open.setIcon(make_icon("folder", "#ffffff", 15))
+        b_h_open.setObjectName("AccentBtn")
+        b_h_open.setFixedHeight(36)
+        b_h_open.clicked.connect(self.open_folder)
+
+        b_h_imp = QPushButton(" Nhập từ thẻ nhớ (Ctrl+G)")
+        b_h_imp.setIcon(make_icon("import", "#facc15", 15))
+        b_h_imp.setFixedHeight(36)
+        b_h_imp.clicked.connect(self.open_import_dialog)
+
+        h_btns.addWidget(b_h_open)
+        h_btns.addWidget(b_h_imp)
+        hcl.addLayout(h_btns)
+
+        h_tip = QLabel("Mẹo v6.5: Ctrl+N mở nhiều tab thư mục · Chuột giữa vào thư mục bên trái mở tab mới · Nháy đúp mép thanh bên để đặt lại độ rộng.")
+        h_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h_tip.setWordWrap(True)
+        h_tip.setStyleSheet("color: #64748b; font-size: 10.5px; border: none; background: transparent;")
+        hcl.addWidget(h_tip)
+
+        hpl.addWidget(home_card)
+
         self.center_stack.addWidget(self.grid_list)
         self.center_stack.addWidget(loupe_page)
         self.center_stack.addWidget(cmp_page)
+        self.center_stack.addWidget(home_page)
+        self.center_stack.setCurrentIndex(3)
 
-        # ---- Collapsible Right EXIF Drawer ----
+        # ---- Collapsible & Resizable Right EXIF Drawer ----
         self.right_drawer = QFrame()
         self.right_drawer.setObjectName("RightDrawer")
-        self.right_drawer.setFixedWidth(272)
+        self.right_drawer.setMinimumWidth(210)
+        self.right_drawer.setMaximumWidth(460)
         self.right_drawer.setVisible(False)
         rdl = QVBoxLayout(self.right_drawer)
         rdl.setContentsMargins(13, 13, 13, 13)
@@ -2366,6 +2849,7 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 0)
         self.splitter.setStretchFactor(3, 0)
+        self.splitter.setSizes([self._left_sidebar_width, 960, self._right_drawer_width, 308])
         grid_ws_lay.addWidget(self.splitter, 1)
 
         self.main_workspace_stack.addWidget(grid_ws_page)
@@ -2436,6 +2920,19 @@ class MainWindow(QMainWindow):
                         event.accept()
                         return True
                     self.copy_current_image_to_clipboard()
+                    return True
+                if k_code == Qt.Key.Key_Tab:
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    self.cycle_tab(1)
+                    return True
+            if (event.modifiers() & Qt.KeyboardModifier.ControlModifier) and (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                if event.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                    if etype == QEvent.Type.ShortcutOverride:
+                        event.accept()
+                        return True
+                    self.cycle_tab(-1)
                     return True
 
         # 1. Direct clicks on Tag Checkbox, AI Keep/Reject Badge & 5 Stars inside Grid Cards
@@ -2572,6 +3069,13 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+C"), self, self.copy_develop_settings)
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, self.paste_develop_settings)
         QShortcut(QKeySequence("Ctrl+Q"), self, self.force_quit_app)
+        QShortcut(QKeySequence("Ctrl+N"), self, self.open_new_tab_dialog)
+        QShortcut(QKeySequence("Ctrl+W"), self, self._shortcut_close_current_tab)
+        QShortcut(QKeySequence("Ctrl+L"), self, self._focus_address_bar)
+        QShortcut(QKeySequence("Alt+Left"), self, lambda: self._navigate_history(-1))
+        QShortcut(QKeySequence("Alt+Right"), self, lambda: self._navigate_history(1))
+        QShortcut(QKeySequence("Alt+Up"), self, self._go_parent_folder)
+        QShortcut(QKeySequence("F11"), self, self.toggle_loupe_fullscreen)
 
     def _close_viewer_and_return_focus(self):
         src_hwnd = self._quicklook_source_hwnd
@@ -2771,6 +3275,7 @@ class MainWindow(QMainWindow):
             is_leaf = (os.path.normcase(full_p) == os.path.normcase(abs_p))
             row_w = FolderTreeRow(depth=depth, name=name, full_path=full_p, is_leaf=is_leaf, count=len(self.items), accent=acc)
             row_w.clicked.connect(self.load_folder)
+            row_w.clicked_new_tab.connect(self.open_folder_in_new_tab)
             self.tree_box.addWidget(row_w)
 
     def _refresh_sidebar_recent_and_drives(self):
@@ -2779,27 +3284,401 @@ class MainWindow(QMainWindow):
         for fp in recents[:5]:
             nm = os.path.basename(fp.rstrip("\\/")) or fp
             parent = os.path.dirname(fp)
-            b = QPushButton(f" {nm}\n {parent}")
+            b = SidebarNavButton(f" {nm}\n {parent}", fp)
             b.setIcon(make_icon("folder", "#eab308", 14))
-            b.setProperty("sideItem", True)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setToolTip(fp)
             b.clicked.connect(lambda checked=False, p=fp: self.load_folder(p))
+            b.clicked_new_tab.connect(self.open_folder_in_new_tab)
             self.recent_box.addWidget(b)
 
         self._clear_layout(self.drives_box)
         for root_p, lbl, is_rem in reng.list_system_drives():
-            b = QPushButton(f" {lbl}")
+            b = SidebarNavButton(f" {lbl}", root_p)
             b.setIcon(make_icon("sdcard" if is_rem else "drive", "#38bdf8" if is_rem else "#94a3b8", 14))
-            b.setProperty("sideItem", True)
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(lambda checked=False, rp=root_p: self._open_drive_picker(rp))
+            b.clicked.connect(lambda checked=False, rp=root_p: self._open_drive_picker(rp, new_tab=False))
+            b.clicked_new_tab.connect(lambda rp=root_p: self._open_drive_picker(rp, new_tab=True))
             self.drives_box.addWidget(b)
 
-    def _open_drive_picker(self, drive_root: str):
+    def _open_drive_picker(self, drive_root: str, new_tab: bool = False):
         d = QFileDialog.getExistingDirectory(self, f"Chọn thư mục ảnh trong {drive_root}", drive_root)
         if d:
-            self.load_folder(d)
+            if new_tab:
+                self.open_folder_in_new_tab(d)
+            else:
+                self.load_folder(d)
+        self._restore_workspace_focus()
+
+    # ------------------------------------------------------------------
+    # Resizable Left & Right Sidebars (Save Width + Double-Click Reset!)
+    # ------------------------------------------------------------------
+
+    def _on_splitter_moved(self, pos: int, index: int):
+        sizes = self.splitter.sizes()
+        if len(sizes) >= 4:
+            if self.left_sidebar.isVisible() and sizes[0] >= 160:
+                self._left_sidebar_width = int(sizes[0])
+                self.settings["left_sidebar_width"] = self._left_sidebar_width
+            if self.right_drawer.isVisible() and sizes[2] >= 210:
+                self._right_drawer_width = int(sizes[2])
+                self.settings["right_drawer_width"] = self._right_drawer_width
+
+    def _on_splitter_handle_dblclick(self, handle_idx: int):
+        sizes = self.splitter.sizes()
+        if len(sizes) < 4:
+            return
+        if handle_idx == 1 and self.left_sidebar.isVisible():
+            default_l = 225
+            delta = sizes[0] - default_l
+            sizes[0] = default_l
+            sizes[1] = max(300, sizes[1] + delta)
+            self._left_sidebar_width = default_l
+            self.settings["left_sidebar_width"] = default_l
+            self.splitter.setSizes(sizes)
+            self.cfg_mgr.save(self.settings)
+            self._update_status_bar(extra="Đã đặt lại độ rộng thanh thư mục trái về mặc định")
+        elif handle_idx == 2 and self.right_drawer.isVisible():
+            default_r = 272
+            delta = sizes[2] - default_r
+            sizes[2] = default_r
+            sizes[1] = max(300, sizes[1] + delta)
+            self._right_drawer_width = default_r
+            self.settings["right_drawer_width"] = default_r
+            self.splitter.setSizes(sizes)
+            self.cfg_mgr.save(self.settings)
+            self._update_status_bar(extra="Đã đặt lại độ rộng thanh thông tin phải về mặc định")
+
+    # ------------------------------------------------------------------
+    # Chrome-Style Folder Tabs, Address Bar & Back/Forward History
+    # ------------------------------------------------------------------
+
+    def _tab_display_label(self, folder: str) -> str:
+        nm = os.path.basename(folder.rstrip("\\/")) or folder
+        return nm if len(nm) <= 24 else nm[:22] + "…"
+
+    def _save_current_tab_snapshot(self):
+        if 0 <= self._active_tab_idx < len(self._tabs):
+            st = self._tabs[self._active_tab_idx]
+            st.folder = self.current_folder
+            st.items = list(self.items)
+            st.ai_metrics_cache = dict(self.ai_metrics_cache)
+            if 0 <= self.current_index < len(self.items):
+                st.current_stem = self.items[self.current_index].stem
+            st.scroll_y = self.grid_list.verticalScrollBar().value()
+
+    def _save_tabs_to_settings(self):
+        self.settings["open_tabs"] = [t.folder for t in self._tabs if t.folder and os.path.isdir(t.folder)]
+        self.settings["active_tab_index"] = max(0, min(max(0, len(self.settings["open_tabs"]) - 1), self._active_tab_idx))
+        self.cfg_mgr.save(self.settings)
+
+    def _update_nav_buttons_and_address(self):
+        if hasattr(self, "txt_address"):
+            self.txt_address.blockSignals(True)
+            self.txt_address.setText(self.current_folder or "")
+            self.txt_address.blockSignals(False)
+        has_dir = bool(self.current_folder and os.path.isdir(self.current_folder))
+        has_parent = False
+        if has_dir:
+            abs_p = os.path.abspath(self.current_folder)
+            par = os.path.dirname(abs_p.rstrip("\\/"))
+            has_parent = bool(par and os.path.normcase(par) != os.path.normcase(abs_p))
+        if hasattr(self, "btn_nav_up"):
+            self.btn_nav_up.setEnabled(has_parent)
+        if 0 <= self._active_tab_idx < len(self._tabs):
+            st = self._tabs[self._active_tab_idx]
+            self.btn_nav_back.setEnabled(len(st.back_history) > 0)
+            self.btn_nav_fwd.setEnabled(len(st.forward_history) > 0)
+        else:
+            if hasattr(self, "btn_nav_back"):
+                self.btn_nav_back.setEnabled(False)
+            if hasattr(self, "btn_nav_fwd"):
+                self.btn_nav_fwd.setEnabled(False)
+
+    def open_new_tab_dialog(self):
+        if self._viewer_mode:
+            self.exit_viewer_to_studio()
+        d = QFileDialog.getExistingDirectory(self, "Chọn thư mục mở ở Tab mới", self.current_folder)
+        if d:
+            self.open_folder_in_new_tab(d)
+        self._restore_workspace_focus()
+
+    def open_folder_in_new_tab(self, folder: str, select_file: str = ""):
+        if not folder or not os.path.isdir(folder):
+            return
+        if self._viewer_mode:
+            self.exit_viewer_to_studio()
+        abs_f = os.path.abspath(folder)
+        self._save_current_tab_snapshot()
+        new_st = FolderTabState(folder=abs_f)
+        self._tabs.append(new_st)
+        new_idx = len(self._tabs) - 1
+
+        self._switching_tabs = True
+        self.folder_tab_bar.addTab(self._tab_display_label(abs_f))
+        self.folder_tab_bar.setTabToolTip(new_idx, abs_f)
+        self.folder_tab_bar.setCurrentIndex(new_idx)
+        self._active_tab_idx = new_idx
+        self._switching_tabs = False
+
+        self.load_folder(abs_f, _from_tab_create=True)
+        if select_file:
+            self._select_file_in_current_folder(select_file)
+        self._save_tabs_to_settings()
+
+    def _on_tab_bar_changed(self, idx: int):
+        if self._switching_tabs:
+            return
+        self.switch_to_tab(idx)
+
+    def switch_to_tab(self, idx: int):
+        if idx < 0 or idx >= len(self._tabs) or idx == self._active_tab_idx:
+            return
+        if self._loupe_in_fullscreen or self.center_stack.currentIndex() in (1, 2):
+            self.close_loupe_or_compare()
+        self._save_current_tab_snapshot()
+
+        if self._thumb_worker and self._thumb_worker.isRunning():
+            self._thumb_worker.cancel()
+            self._thumb_worker.wait(80)
+
+        self._switching_tabs = True
+        self._active_tab_idx = idx
+        if self.folder_tab_bar.currentIndex() != idx:
+            self.folder_tab_bar.setCurrentIndex(idx)
+        self._switching_tabs = False
+
+        st = self._tabs[idx]
+        self._viewer_fast_loaded = False
+        self.current_folder = st.folder
+        self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
+        self.ai_metrics_cache = dict(st.ai_metrics_cache)
+        if st.items:
+            self.items = list(st.items)
+        else:
+            fmode = str(self.cmb_ftype.currentData() or "paired")
+            self.items = reng.scan_folder_photos(self.current_folder, file_view_mode=fmode)
+            st.items = list(self.items)
+
+        self.center_stack.setCurrentIndex(0)
+        self._refresh_sidebar_tree()
+        self._update_nav_buttons_and_address()
+        self._apply_filters(select_first=True)
+        if st.current_stem:
+            for r_i, item_i in enumerate(self.visible_indices):
+                if self.items[item_i].stem == st.current_stem:
+                    self.grid_list.setCurrentRow(r_i)
+                    break
+        if st.scroll_y > 0:
+            self.grid_list.verticalScrollBar().setValue(st.scroll_y)
+        if any(it.primary_path not in self._thumb_cache for it in self.items):
+            self._start_thumb_worker()
+        if self.ai_cull_workspace is not None:
+            self.ai_cull_workspace.sync_folder_from_main()
+        self._save_tabs_to_settings()
+        self._restore_workspace_focus()
+
+    def _on_tab_moved(self, from_idx: int, to_idx: int):
+        if 0 <= from_idx < len(self._tabs) and 0 <= to_idx < len(self._tabs):
+            moved = self._tabs.pop(from_idx)
+            self._tabs.insert(to_idx, moved)
+            self._active_tab_idx = self.folder_tab_bar.currentIndex()
+            self._save_tabs_to_settings()
+
+    def close_tab(self, idx: int):
+        if idx < 0 or idx >= len(self._tabs):
+            return
+        if self._loupe_in_fullscreen or self.center_stack.currentIndex() in (1, 2):
+            self.close_loupe_or_compare()
+        if idx == self._active_tab_idx:
+            self._save_current_tab_snapshot()
+
+        self._switching_tabs = True
+        self._tabs.pop(idx)
+        self.folder_tab_bar.removeTab(idx)
+        self._switching_tabs = False
+
+        if not self._tabs:
+            if self._thumb_worker and self._thumb_worker.isRunning():
+                self._thumb_worker.cancel()
+                self._thumb_worker.wait(80)
+            self._active_tab_idx = -1
+            self.current_folder = ""
+            self.items = []
+            self.visible_indices = []
+            self.current_index = -1
+            self.ai_metrics_cache.clear()
+            self.grid_list.clear()
+            self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — Duyệt RAW Siêu Nét & Lọc Ảnh AI")
+            self.center_stack.setCurrentIndex(3)
+            self._refresh_sidebar_tree()
+            self._update_nav_buttons_and_address()
+            self._update_status_bar()
+            self._save_tabs_to_settings()
+            return
+
+        new_idx = min(idx, len(self._tabs) - 1)
+        self._active_tab_idx = -1
+        self.switch_to_tab(new_idx)
+
+    def _shortcut_close_current_tab(self):
+        if self._is_typing_in_text_input() or self._viewer_mode or self._is_in_ai_studio():
+            return
+        if 0 <= self._active_tab_idx < len(self._tabs):
+            self.close_tab(self._active_tab_idx)
+
+    def cycle_tab(self, delta: int):
+        if self._viewer_mode or self._is_in_ai_studio() or len(self._tabs) < 2:
+            return
+        nxt = (self._active_tab_idx + delta) % len(self._tabs)
+        self.switch_to_tab(nxt)
+
+    def _focus_address_bar(self):
+        if self._viewer_mode or self._is_in_ai_studio():
+            return
+        if self.center_stack.currentIndex() in (1, 2):
+            self.close_loupe_or_compare()
+        self.txt_address.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.txt_address.selectAll()
+
+    def _revert_address_and_focus(self):
+        self.txt_address.setText(self.current_folder or "")
+        self._restore_workspace_focus()
+
+    def _select_file_in_current_folder(self, file_path: str):
+        norm_p = os.path.normcase(os.path.abspath(file_path))
+        stem_p = os.path.splitext(os.path.basename(file_path))[0].lower()
+        for row, idx in enumerate(self.visible_indices):
+            it = self.items[idx]
+            if norm_p in (os.path.normcase(it.primary_path), os.path.normcase(it.raw_path), os.path.normcase(it.jpg_path)) or it.stem.lower() == stem_p:
+                self.grid_list.setCurrentRow(row)
+                cur_it = self.grid_list.item(row)
+                if cur_it is not None:
+                    self.grid_list.scrollToItem(cur_it, QAbstractItemView.ScrollHint.PositionAtCenter)
+                break
+
+    def _on_address_submitted(self, raw_text: str, new_tab: bool = False):
+        cleaned = (raw_text or "").strip().strip('"').strip("'").strip()
+        if not cleaned:
+            self._revert_address_and_focus()
+            return
+        cleaned = os.path.expandvars(os.path.expanduser(cleaned))
+        target_file = ""
+        if os.path.isfile(cleaned):
+            target_file = os.path.abspath(cleaned)
+            target_dir = os.path.dirname(target_file)
+        elif os.path.isdir(cleaned):
+            target_dir = os.path.abspath(cleaned)
+        else:
+            QMessageBox.warning(self, "Không tìm thấy thư mục", f"Đường dẫn không tồn tại:\n{cleaned}")
+            self.txt_address.setFocus()
+            self.txt_address.selectAll()
+            return
+
+        if new_tab or not self._tabs:
+            self.open_folder_in_new_tab(target_dir, select_file=target_file)
+        else:
+            self.load_folder(target_dir)
+            if target_file:
+                self._select_file_in_current_folder(target_file)
+        self._restore_workspace_focus()
+
+    def _navigate_history(self, delta: int):
+        if self._viewer_mode or self._is_in_ai_studio():
+            return
+        if not (0 <= self._active_tab_idx < len(self._tabs)):
+            return
+        st = self._tabs[self._active_tab_idx]
+        if delta < 0:
+            while st.back_history:
+                prev_dir = st.back_history.pop()
+                if os.path.isdir(prev_dir):
+                    if self.current_folder:
+                        st.forward_history.append(self.current_folder)
+                    self.load_folder(prev_dir, _record_history=False)
+                    return
+        else:
+            while st.forward_history:
+                nxt_dir = st.forward_history.pop()
+                if os.path.isdir(nxt_dir):
+                    if self.current_folder:
+                        st.back_history.append(self.current_folder)
+                    self.load_folder(nxt_dir, _record_history=False)
+                    return
+        self._update_nav_buttons_and_address()
+
+    def _restore_saved_tabs(self):
+        if self._viewer_mode or self._tabs:
+            return
+        saved = [p for p in (self.settings.get("open_tabs") or []) if isinstance(p, str) and os.path.isdir(p)]
+        if not saved:
+            self.center_stack.setCurrentIndex(3)
+            self._update_nav_buttons_and_address()
+            return
+        act_idx = int(self.settings.get("active_tab_index", 0))
+        act_idx = max(0, min(len(saved) - 1, act_idx))
+
+        self._switching_tabs = True
+        for i, fp in enumerate(saved):
+            abs_p = os.path.abspath(fp)
+            self._tabs.append(FolderTabState(folder=abs_p))
+            self.folder_tab_bar.addTab(self._tab_display_label(abs_p))
+            self.folder_tab_bar.setTabToolTip(i, abs_p)
+        self._active_tab_idx = -1
+        self._switching_tabs = False
+        self.switch_to_tab(act_idx)
+
+    # ------------------------------------------------------------------
+    # Multi-Select Star & Color Filter Helpers (Photo Mechanic / Bridge Style)
+    # ------------------------------------------------------------------
+
+    def _on_star_filter_toggled(self):
+        if self.chk_star_filter.isChecked() and not self._selected_stars:
+            self._selected_stars = {1, 2, 3, 4, 5}
+            for v, b in self._star_btns.items():
+                b.blockSignals(True)
+                b.setChecked(v in self._selected_stars)
+                b.blockSignals(False)
+        self._apply_filters()
+        self._restore_workspace_focus()
+
+    def _toggle_star_level(self, val: int, checked: bool):
+        if checked:
+            self._selected_stars.add(val)
+            if not self.chk_star_filter.isChecked():
+                self.chk_star_filter.blockSignals(True)
+                self.chk_star_filter.setChecked(True)
+                self.chk_star_filter.blockSignals(False)
+        else:
+            self._selected_stars.discard(val)
+            if not self._selected_stars and self.chk_star_filter.isChecked():
+                self.chk_star_filter.blockSignals(True)
+                self.chk_star_filter.setChecked(False)
+                self.chk_star_filter.blockSignals(False)
+        self._apply_filters()
+        self._restore_workspace_focus()
+
+    def _on_color_filter_toggled(self):
+        if self.chk_color_filter.isChecked() and not self._selected_colors:
+            self._selected_colors = set(reng.COLOR_LABELS.keys())
+            for k, b in self._color_btns.items():
+                b.blockSignals(True)
+                b.setChecked(k in self._selected_colors)
+                b.blockSignals(False)
+        self._apply_filters()
+        self._restore_workspace_focus()
+
+    def _toggle_color_level(self, key: str, checked: bool):
+        if checked:
+            self._selected_colors.add(key)
+            if not self.chk_color_filter.isChecked():
+                self.chk_color_filter.blockSignals(True)
+                self.chk_color_filter.setChecked(True)
+                self.chk_color_filter.blockSignals(False)
+        else:
+            self._selected_colors.discard(key)
+            if not self._selected_colors and self.chk_color_filter.isChecked():
+                self.chk_color_filter.blockSignals(True)
+                self.chk_color_filter.setChecked(False)
+                self.chk_color_filter.blockSignals(False)
+        self._apply_filters()
         self._restore_workspace_focus()
 
     # ------------------------------------------------------------------
@@ -2837,31 +3716,60 @@ class MainWindow(QMainWindow):
             self.load_folder(self.current_folder)
         self._restore_workspace_focus()
 
-    def load_folder(self, folder: str):
+    def load_folder(self, folder: str, _record_history: bool = True, _from_tab_create: bool = False):
         if not folder or not os.path.isdir(folder):
             return
         if self._thumb_worker and self._thumb_worker.isRunning():
             self._thumb_worker.cancel()
             self._thumb_worker.wait(120)
 
+        abs_f = os.path.abspath(folder)
+        prev_folder = self.current_folder
+
+        if not self._tabs:
+            self._switching_tabs = True
+            self._tabs.append(FolderTabState(folder=abs_f))
+            self.folder_tab_bar.addTab(self._tab_display_label(abs_f))
+            self.folder_tab_bar.setTabToolTip(0, abs_f)
+            self.folder_tab_bar.setCurrentIndex(0)
+            self._active_tab_idx = 0
+            self._switching_tabs = False
+        elif 0 <= self._active_tab_idx < len(self._tabs):
+            st = self._tabs[self._active_tab_idx]
+            if _record_history and (not _from_tab_create) and prev_folder and os.path.normcase(prev_folder) != os.path.normcase(abs_f):
+                st.back_history.append(prev_folder)
+                if len(st.back_history) > 40:
+                    st.back_history = st.back_history[-40:]
+                st.forward_history.clear()
+            st.folder = abs_f
+            self.folder_tab_bar.setTabText(self._active_tab_idx, self._tab_display_label(abs_f))
+            self.folder_tab_bar.setTabToolTip(self._active_tab_idx, abs_f)
+
         self._viewer_fast_loaded = False
-        self.current_folder = os.path.abspath(folder)
+        self.current_folder = abs_f
         self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
         self.settings["recent_folders"] = self.cfg_mgr.push_recent_folder(self.current_folder)
         self.raw_decoder.clear_cache()
-        self._thumb_cache.clear()
+        if len(self._thumb_cache) > 1800:
+            self._thumb_cache.clear()
         self.ai_metrics_cache.clear()
 
         fmode = str(self.cmb_ftype.currentData() or "paired")
         self.items = reng.scan_folder_photos(self.current_folder, file_view_mode=fmode)
+        if 0 <= self._active_tab_idx < len(self._tabs):
+            self._tabs[self._active_tab_idx].items = list(self.items)
+            self._tabs[self._active_tab_idx].ai_metrics_cache = {}
         self.center_stack.setCurrentIndex(0)
 
         self._refresh_sidebar_tree()
         self._refresh_sidebar_recent_and_drives()
+        self._update_nav_buttons_and_address()
         self._apply_filters(select_first=True)
         self._start_thumb_worker()
         if self.ai_cull_workspace is not None:
             self.ai_cull_workspace.sync_folder_from_main()
+        if not _from_tab_create:
+            self._save_tabs_to_settings()
         self._restore_workspace_focus()
 
     def _on_file_view_mode_changed(self):
@@ -2912,8 +3820,8 @@ class MainWindow(QMainWindow):
     def _apply_filters(self, select_first: bool = False, target_row: Optional[int] = None, preserve_scroll: bool = False):
         prev = self.current_index
         ai_f = str(self.cmb_ai.currentData() or "all")
-        st_f = str(self.cmb_star.currentData() or "all")
-        co_f = str(self.cmb_color.currentData() or "all")
+        star_on = bool(self.chk_star_filter.isChecked() and self._selected_stars)
+        color_on = bool(self.chk_color_filter.isChecked() and self._selected_colors)
         q = self.txt_search.text().strip().lower()
         sort_k = str(self.cmb_sort.currentData() or "date_asc")
 
@@ -2937,14 +3845,12 @@ class MainWindow(QMainWindow):
                 continue
             if ai_f == "ai_blink" and not it.is_blink:
                 continue
-            if st_f == "0" and it.rating != 0:
+            if star_on and (it.rating not in self._selected_stars):
                 continue
-            if st_f in ("1", "2", "3", "4", "5") and it.rating < int(st_f):
-                continue
-            if co_f == "none" and it.color_label != "":
-                continue
-            if co_f not in ("all", "none") and it.color_label != co_f:
-                continue
+            if color_on:
+                c_key = it.color_label if it.color_label else "none"
+                if c_key not in self._selected_colors:
+                    continue
             if q and q not in it.display_name.lower():
                 continue
             matched.append(i)
@@ -2986,8 +3892,10 @@ class MainWindow(QMainWindow):
             self._on_grid_row_changed(row)
         else:
             self.current_index = -1
-            if self.center_stack.currentIndex() != 0:
-                self.center_stack.setCurrentIndex(0)
+            if not self._tabs and not self.current_folder:
+                self.center_stack.setCurrentIndex(3)
+            elif self.center_stack.currentIndex() in (1, 2):
+                self.close_loupe_or_compare()
         self._update_status_bar()
 
     def refresh_all_views(self):
@@ -3117,22 +4025,81 @@ class MainWindow(QMainWindow):
         else:
             self.open_loupe_view()
 
+    def _enter_loupe_fullscreen(self):
+        if self._loupe_in_fullscreen:
+            return
+        self._pre_loupe_was_maximized = self.isMaximized()
+        self._loupe_in_fullscreen = True
+        if not self._viewer_mode:
+            self.top_toolbar.setVisible(False)
+            self.tab_bar_frame.setVisible(False)
+            self.address_bar_frame.setVisible(False)
+            self.filter_bar.setVisible(False)
+            self.left_sidebar.setVisible(False)
+            self.status_bar_widget.setVisible(False)
+        self.btn_loupe_fs.blockSignals(True)
+        self.btn_loupe_fs.setChecked(True)
+        self.btn_loupe_fs.blockSignals(False)
+        self.showFullScreen()
+
+    def _exit_loupe_fullscreen(self):
+        if not self._loupe_in_fullscreen:
+            return
+        self._loupe_in_fullscreen = False
+        self.btn_loupe_fs.blockSignals(True)
+        self.btn_loupe_fs.setChecked(False)
+        self.btn_loupe_fs.blockSignals(False)
+        if self._pre_loupe_was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        if not self._viewer_mode:
+            self.top_toolbar.setVisible(True)
+            self.tab_bar_frame.setVisible(True)
+            self.address_bar_frame.setVisible(True)
+            self.filter_bar.setVisible(True)
+            self.left_sidebar.setVisible(True)
+            self.status_bar_widget.setVisible(True)
+            self._apply_saved_splitter_sizes()
+
+    def toggle_loupe_fullscreen(self):
+        if self.center_stack.currentIndex() != 1:
+            return
+        if self._loupe_in_fullscreen:
+            self._exit_loupe_fullscreen()
+        else:
+            self._enter_loupe_fullscreen()
+        self._restore_workspace_focus()
+
+    def _apply_saved_splitter_sizes(self):
+        sizes = self.splitter.sizes()
+        if len(sizes) >= 4:
+            lw = self._left_sidebar_width if self.left_sidebar.isVisible() else 0
+            rw = self._right_drawer_width if self.right_drawer.isVisible() else 0
+            dw = sizes[3] if self.develop_panel.isVisible() else 0
+            cw = max(320, self.width() - lw - rw - dw - 16)
+            self.splitter.setSizes([lw, cw, rw, dw])
+
     def open_loupe_view(self):
         if self.current_index < 0 or self.current_index >= len(self.items):
             return
         self.center_stack.setCurrentIndex(1)
+        if (not self._viewer_mode) and bool(self.settings.get("loupe_fullscreen", True)):
+            self._enter_loupe_fullscreen()
         self._load_loupe_for_index(self.current_index, reset_view=True)
         self._restore_workspace_focus()
 
     def close_loupe_or_compare(self):
-        if self.center_stack.currentIndex() != 0:
+        if self._loupe_in_fullscreen:
+            self._exit_loupe_fullscreen()
+        if self.center_stack.currentIndex() in (1, 2):
             if self.loupe_canvas.is_crop_mode():
                 self.loupe_canvas.set_crop_mode(False)
                 self.btn_loupe_crop.setChecked(False)
             if self.develop_panel.isVisible():
                 self.develop_panel.setVisible(False)
                 self.btn_loupe_dev.setChecked(False)
-            self.center_stack.setCurrentIndex(0)
+            self.center_stack.setCurrentIndex(0 if (self._tabs or self.current_folder) else 3)
             self._restore_workspace_focus()
 
     def _shortcut_zoom_1to1(self):
@@ -3686,6 +4653,9 @@ class MainWindow(QMainWindow):
     def open_settings_dialog(self):
         self._run_modal_dialog(dlgs.SettingsDialog(self, self))
 
+    def open_bug_report_dialog(self):
+        self._run_modal_dialog(dlgs.BugReportDialog(self, parent=self))
+
     # ------------------------------------------------------------------
     # Lightroom-Style Quick Develop (Tone, Presence & Crop/Straighten)
     # ------------------------------------------------------------------
@@ -3742,6 +4712,7 @@ class MainWindow(QMainWindow):
         if checked and hasattr(self, "develop_panel") and self.develop_panel.isVisible():
             self._close_develop_panel()
         self.right_drawer.setVisible(checked)
+        self._apply_saved_splitter_sizes()
         if checked and 0 <= self.current_index < len(self.items):
             self._update_exif_drawer(self.items[self.current_index])
 
@@ -4016,8 +4987,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _apply_viewer_chrome(self, viewer_on: bool):
+        if viewer_on and self._loupe_in_fullscreen:
+            self._exit_loupe_fullscreen()
         self._viewer_mode = bool(viewer_on)
         self.top_toolbar.setVisible(not viewer_on)
+        self.tab_bar_frame.setVisible(not viewer_on)
+        self.address_bar_frame.setVisible(not viewer_on)
         self.filter_bar.setVisible(not viewer_on)
         self.left_sidebar.setVisible(not viewer_on)
         self.status_bar_widget.setVisible(not viewer_on)
@@ -4125,8 +5100,18 @@ class MainWindow(QMainWindow):
                 reng.ensure_item_xmp_loaded(it)
             self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
             self.settings["recent_folders"] = self.cfg_mgr.push_recent_folder(self.current_folder)
+            if not self._tabs:
+                self._switching_tabs = True
+                self._tabs.append(FolderTabState(folder=self.current_folder, items=list(self.items)))
+                self.folder_tab_bar.addTab(self._tab_display_label(self.current_folder))
+                self.folder_tab_bar.setTabToolTip(0, self.current_folder)
+                self.folder_tab_bar.setCurrentIndex(0)
+                self._active_tab_idx = 0
+                self._switching_tabs = False
+                self._save_tabs_to_settings()
             self._refresh_sidebar_tree()
             self._refresh_sidebar_recent_and_drives()
+            self._update_nav_buttons_and_address()
             self.center_stack.setCurrentIndex(0)
             self._apply_filters(select_first=False)
             if 0 <= keep_idx < len(self.items) and keep_idx in self.visible_indices:
@@ -4143,7 +5128,8 @@ class MainWindow(QMainWindow):
                 self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — {self.current_folder}")
             else:
                 self.setWindowTitle(f"CNT Pick v{reng.APP_VERSION_STR} — Duyệt RAW Siêu Nét & Lọc Ảnh AI")
-            self.center_stack.setCurrentIndex(0)
+            self.center_stack.setCurrentIndex(0 if (self._tabs or self.current_folder) else 3)
+            self._update_nav_buttons_and_address()
         self._restore_workspace_focus()
 
     def open_path_from_os(self, target_path: str, force_studio: bool = False):
@@ -4273,6 +5259,30 @@ class MainWindow(QMainWindow):
         self.close()
         QApplication.instance().quit()
 
+    def shutdown_for_update(self):
+        """Immediately releases IPC, tray, hook, workers & exits process cleanly so the new EXE swaps in <0.5s."""
+        self._force_quit_flag = True
+        try:
+            self._save_tabs_to_settings()
+        except Exception:
+            pass
+        try:
+            if self._tray_icon is not None:
+                self._tray_icon.hide()
+            if hasattr(self, "_quicklook_watcher") and self._quicklook_watcher is not None:
+                self._quicklook_watcher.stop()
+            if self._ipc_server is not None:
+                self._ipc_server.close()
+            if self.ai_cull_workspace is not None:
+                self.ai_cull_workspace.cancel_ai_scan()
+            if self._thumb_worker and self._thumb_worker.isRunning():
+                self._thumb_worker.cancel()
+            self.raw_decoder.stop_manager()
+        except Exception:
+            pass
+        self.hide()
+        QApplication.instance().quit()
+
     def closeEvent(self, event):
         if (
             (not self._force_quit_flag)
@@ -4280,6 +5290,9 @@ class MainWindow(QMainWindow):
             and self._tray_icon is not None
             and self._tray_icon.isVisible()
         ):
+            if self._loupe_in_fullscreen:
+                self._exit_loupe_fullscreen()
+            self._save_tabs_to_settings()
             event.ignore()
             self.hide()
             self.raw_decoder.clear_cache()
@@ -4305,7 +5318,7 @@ class MainWindow(QMainWindow):
             self._thumb_worker.cancel()
         self.raw_decoder.stop_manager()
         self.raw_decoder.wait(500)
-        self.cfg_mgr.save(self.settings)
+        self._save_tabs_to_settings()
         super().closeEvent(event)
 
 
@@ -4337,12 +5350,31 @@ def main():
     app.setOrganizationName("Chu Toan Foto")
     app.setWindowIcon(make_icon("logo", "#ffffff", 32))
 
+    # Clean up temporary .new update binary asynchronously if launched right after self-update
+    raw_args = list(sys.argv[1:])
+    if "--cleanup-update" in raw_args:
+        c_i = raw_args.index("--cleanup-update")
+        cleanup_path = raw_args[c_i + 1] if (c_i + 1 < len(raw_args)) else ""
+        raw_args = raw_args[:c_i] + raw_args[c_i + 2:]
+        if cleanup_path:
+            def _bg_cleanup(p_del: str):
+                for _ in range(20):
+                    time.sleep(0.5)
+                    try:
+                        if os.path.isfile(p_del):
+                            os.remove(p_del)
+                        if not os.path.exists(p_del):
+                            break
+                    except Exception:
+                        pass
+            threading.Thread(target=_bg_cleanup, args=(cleanup_path,), daemon=True).start()
+
     # Parse CLI arguments: --tray | --viewer <img_path> | --studio <dir_or_file> | <path>
-    start_in_tray = "--tray" in sys.argv[1:]
-    explicit_viewer = "--viewer" in sys.argv[1:]
-    explicit_studio = "--studio" in sys.argv[1:]
+    start_in_tray = "--tray" in raw_args
+    explicit_viewer = "--viewer" in raw_args
+    explicit_studio = "--studio" in raw_args
     launch_target = ""
-    for arg in sys.argv[1:]:
+    for arg in raw_args:
         if arg and not arg.startswith("-") and os.path.exists(arg):
             launch_target = os.path.abspath(arg)
             break
@@ -4384,6 +5416,8 @@ def main():
         w.show()
         if launch_target:
             QTimer.singleShot(15, lambda p=launch_target: w.open_path_from_os(p, force_studio=True))
+        else:
+            QTimer.singleShot(25, w._restore_saved_tabs)
     sys.exit(app.exec())
 
 
