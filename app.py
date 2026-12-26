@@ -174,6 +174,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -294,10 +296,11 @@ def build_stylesheet(theme_key: str, accent: str) -> str:
         border-bottom: none;
         border-top-left-radius: 7px;
         border-top-right-radius: 7px;
-        padding: 4px 10px 4px 11px;
+        padding: 4px 6px 4px 10px;
         margin-right: 3px;
         min-width: 96px;
-        max-width: 210px;
+        max-width: 196px;
+        height: 22px;
         font-size: 11.2px;
         font-weight: 600;
     }}
@@ -312,16 +315,35 @@ def build_stylesheet(theme_key: str, accent: str) -> str:
         border-top: 2px solid {accent};
         font-weight: 700;
     }}
+    QPushButton[tabCloseBtn="true"] {{
+        background: transparent;
+        border: none;
+        border-radius: 4px;
+        padding: 0px;
+        min-height: 0px;
+        margin-left: 3px;
+    }}
+    QPushButton[tabCloseBtn="true"]:hover {{
+        background-color: rgba(239, 68, 68, 0.28);
+    }}
     QFrame#AddressBar {{
-        background-color: {p['sub']};
+        background-color: {p['surf']};
         border-bottom: 1px solid {p['border']};
+    }}
+    QFrame#ToolbarSep {{
+        background-color: {p['border']};
+        max-width: 1px;
+        min-width: 1px;
+        margin-top: 4px;
+        margin-bottom: 4px;
     }}
     QPushButton[starChip="true"] {{
         background-color: transparent;
         border: 1px solid transparent;
         border-radius: 5px;
-        padding: 1px 5px;
+        padding: 1px 6px;
         min-height: 16px;
+        min-width: 18px;
         color: {p['muted']};
         font-family: "Cascadia Mono", "Consolas", monospace;
         font-size: 10.6px;
@@ -332,7 +354,7 @@ def build_stylesheet(theme_key: str, accent: str) -> str:
         color: {p['text']};
     }}
     QPushButton[starChip="true"]:checked {{
-        background-color: rgba(250, 204, 21, 0.20);
+        background-color: rgba(250, 204, 21, 0.22);
         border: 1px solid #facc15;
         color: #facc15;
     }}
@@ -707,28 +729,158 @@ class StudioSplitter(QSplitter):
         return StudioSplitterHandle(self.orientation(), self)
 
 
-class SidebarNavButton(QPushButton):
-    """Sidebar folder button supporting Left-click (current tab) & Middle/Ctrl-click (new tab!)."""
-    clicked_open = Signal(str)
+class SidebarFitScrollArea(QScrollArea):
+    """ScrollArea that locks child widget width to exact viewport width — 0px horizontal clipping ever!"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+    def _sync_width(self):
+        w = self.widget()
+        if w is not None:
+            vw = self.viewport().width()
+            if vw > 20:
+                w.setFixedWidth(vw)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_width()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_width()
+
+
+class RecentFolderRow(QWidget):
+    """Crisp 2-line elided recent-folder item (never overlaps or clips text!)."""
+    clicked = Signal(str)
     clicked_new_tab = Signal(str)
 
-    def __init__(self, text: str, path: str, parent=None):
-        super().__init__(text, parent)
-        self._nav_path = path
-        self.setProperty("sideItem", True)
+    def __init__(self, name: str, parent_dir: str, full_path: str, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.parent_dir = parent_dir
+        self.full_path = full_path
+        self._hovered = False
+        self.setFixedHeight(40)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setToolTip(f"{path}\n(Nhấp giữa hoặc Ctrl+Click để mở ở tab mới)")
+        self.setToolTip(f"{full_path}\n(Nhấp giữa hoặc Ctrl+Click để mở ở tab mới)")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
-            self.clicked_new_tab.emit(self._nav_path)
+            self.clicked_new_tab.emit(self.full_path)
             event.accept()
             return
-        if event.button() == Qt.MouseButton.LeftButton and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-            self.clicked_new_tab.emit(self._nav_path)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.clicked_new_tab.emit(self.full_path)
+            else:
+                self.clicked.emit(self.full_path)
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(148, 163, 184, 26)))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 1.0, -0.5, -1.0), 7.0, 7.0)
+
+        ic_pm = make_icon("folder_filled", "#eab308", 15).pixmap(15, 15)
+        p.drawPixmap(8, 7, ic_pm)
+
+        tx = 29
+        avail_w = max(24, self.width() - tx - 8)
+        p.setFont(ui_font(8.6, QFont.Weight.DemiBold))
+        p.setPen(QColor("#e2e8f0"))
+        line1 = p.fontMetrics().elidedText(self.name, Qt.TextElideMode.ElideRight, avail_w)
+        p.drawText(QRectF(tx, 3.0, avail_w, 17.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line1)
+
+        p.setFont(mono_font(7.2, QFont.Weight.Normal))
+        p.setPen(QColor("#64748b"))
+        line2 = p.fontMetrics().elidedText(self.parent_dir, Qt.TextElideMode.ElideMiddle, avail_w)
+        p.drawText(QRectF(tx, 20.0, avail_w, 15.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, line2)
+
+
+class DriveNavRow(QWidget):
+    """Crisp single-line elided drive/SD card item for Left Sidebar."""
+    clicked = Signal(str)
+    clicked_new_tab = Signal(str)
+
+    def __init__(self, label: str, root_path: str, is_removable: bool = False, parent=None):
+        super().__init__(parent)
+        self.label = label
+        self.root_path = root_path
+        self.is_removable = is_removable
+        self._hovered = False
+        self.setFixedHeight(28)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(f"{root_path} — {label}\n(Nhấp giữa hoặc Ctrl+Click để mở ở tab mới)")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self.clicked_new_tab.emit(self.root_path)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.clicked_new_tab.emit(self.root_path)
+            else:
+                self.clicked.emit(self.root_path)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if self._hovered:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(148, 163, 184, 26)))
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 1.0, -0.5, -1.0), 6.0, 6.0)
+
+        ic_pm = make_icon("sdcard" if self.is_removable else "drive", "#38bdf8" if self.is_removable else "#94a3b8", 14).pixmap(14, 14)
+        p.drawPixmap(8, int((self.height() - 14) * 0.5), ic_pm)
+
+        tx = 28
+        avail_w = max(24, self.width() - tx - 8)
+        p.setFont(ui_font(8.6, QFont.Weight.Medium))
+        p.setPen(QColor("#cbd5e1"))
+        txt = p.fontMetrics().elidedText(self.label, Qt.TextElideMode.ElideRight, avail_w)
+        p.drawText(QRectF(tx, 0.0, avail_w, float(self.height())), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, txt)
 
 
 class AddressLineEdit(QLineEdit):
@@ -821,13 +973,13 @@ class FolderTreeRow(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(r, 7.0, 7.0)
 
-        step = 13.0
-        base_x = 8.0 + self.depth * step
+        step = 10.5
+        base_x = 7.0 + self.depth * step
         cy = self.height() * 0.5
 
         # Crisp TMV L-shaped rounded connector elbow from parent column!
         if self.depth > 0:
-            vx = 8.0 + (self.depth - 1) * step + 5.5
+            vx = 7.0 + (self.depth - 1) * step + 5.0
             elbow = QPainterPath()
             elbow.moveTo(vx, 0.0)
             elbow.lineTo(vx, cy - 4.0)
@@ -1855,7 +2007,7 @@ class MainWindow(QMainWindow):
         # Fullscreen Loupe & Resizable Sidebar State
         self._loupe_in_fullscreen: bool = False
         self._pre_loupe_was_maximized: bool = False
-        self._left_sidebar_width: int = max(160, min(460, int(self.settings.get("left_sidebar_width", 225))))
+        self._left_sidebar_width: int = max(215, min(420, int(self.settings.get("left_sidebar_width", 242))))
         self._right_drawer_width: int = max(210, min(460, int(self.settings.get("right_drawer_width", 272))))
 
         self._viewer_mode: bool = bool(viewer_startup)
@@ -2024,11 +2176,11 @@ class MainWindow(QMainWindow):
         rdy, tot = aic.count_ready_models()
         ort_ok = aic.is_onnxruntime_available()
         if rdy == tot and ort_ok:
-            self.btn_ai_models.setText(f" AI Pro {rdy}/{tot}")
+            self.btn_ai_models.setText(f" AI {rdy}/{tot}")
             self.btn_ai_models.setIcon(make_icon("ai_chip", "#4ade80", 14))
             self.btn_ai_models.setStyleSheet(
                 "background-color: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.45); "
-                "border-radius: 14px; color: #6ee7b7; padding: 4px 11px; font-size: 11px; font-weight: 800;"
+                "border-radius: 14px; color: #6ee7b7; padding: 2px 10px; font-size: 10.8px; font-weight: 800;"
             )
             self.btn_ai_models.setToolTip("Đã đủ 4/4 Model AI Local Offline (YuNet + FaceMesh 478 + EyeCNN + MobileNetV3)")
         else:
@@ -2036,7 +2188,7 @@ class MainWindow(QMainWindow):
             self.btn_ai_models.setIcon(make_icon("download", "#fde047", 14))
             self.btn_ai_models.setStyleSheet(
                 "background-color: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); "
-                "border-radius: 14px; color: #fde047; padding: 4px 11px; font-size: 11px; font-weight: 800;"
+                "border-radius: 14px; color: #fde047; padding: 2px 10px; font-size: 10.8px; font-weight: 800;"
             )
             self.btn_ai_models.setToolTip("Bấm để tải 4 Model AI Local Offline (~8.9 MB)")
 
@@ -2056,142 +2208,238 @@ class MainWindow(QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # ============== ROW 1: MAIN STUDIO COMMAND HEADER (48px) ==============
+        def _vsep() -> QFrame:
+            sp = QFrame()
+            sp.setObjectName("ToolbarSep")
+            sp.setFixedWidth(1)
+            return sp
+
+        # ============== ROW 1: CHROME-STYLE TAB STRIP & SYSTEM UTILITY HEADER (38px) ==============
         tb = QFrame()
         self.top_toolbar = tb
         tb.setObjectName("TopToolbar")
-        tb.setFixedHeight(48)
+        tb.setFixedHeight(38)
         tl = QHBoxLayout(tb)
-        tl.setContentsMargins(12, 7, 12, 7)
-        tl.setSpacing(7)
+        tl.setContentsMargins(10, 4, 10, 0)
+        tl.setSpacing(6)
 
         logo_lbl = QLabel()
-        logo_lbl.setPixmap(make_icon("logo", "#ffffff", 24).pixmap(24, 24))
+        logo_lbl.setPixmap(make_icon("logo", "#ffffff", 21).pixmap(21, 21))
+        logo_lbl.setStyleSheet("padding-bottom: 3px; background: transparent;")
         brand_lbl = QLabel("CNT PICK")
         brand_lbl.setStyleSheet(
             'font-family: "Segoe UI Variable Display", "Segoe UI", Arial, sans-serif; '
-            'font-weight: 900; font-size: 13.5px; letter-spacing: 0.9px; background: transparent;'
+            'font-weight: 900; font-size: 12.8px; letter-spacing: 0.8px; padding-bottom: 3px; background: transparent;'
         )
         ver_lbl = QLabel(f"v{reng.APP_VERSION_STR}")
-        ver_lbl.setFont(mono_font(7.6, QFont.Weight.Bold))
+        ver_lbl.setFont(mono_font(7.2, QFont.Weight.Bold))
         ver_lbl.setStyleSheet(
-            "background-color: rgba(250, 204, 21, 0.14); border: 1px solid rgba(250, 204, 21, 0.40); "
-            "color: #fde047; border-radius: 5px; padding: 1px 6px;"
+            "background-color: rgba(250, 204, 21, 0.14); border: 1px solid rgba(250, 204, 21, 0.36); "
+            "color: #fde047; border-radius: 5px; padding: 1px 5px; margin-bottom: 3px;"
         )
         tl.addWidget(logo_lbl)
         tl.addWidget(brand_lbl)
         tl.addWidget(ver_lbl)
-        tl.addSpacing(10)
+        tl.addSpacing(4)
+        tl.addWidget(_vsep())
+        tl.addSpacing(4)
 
-        b_open = QPushButton(" Mở thư mục")
-        b_open.setIcon(make_icon("folder", "#7dd3fc", 15))
-        b_open.setFixedHeight(32)
-        b_open.clicked.connect(self.open_folder)
-        tl.addWidget(b_open)
+        # Inline Chrome-Style Folder Tabs right in the top bar (saves an entire 34px row!)
+        self.tab_bar_frame = QWidget()
+        self.tab_bar_frame.setStyleSheet("background: transparent;")
+        tbf_lay = QHBoxLayout(self.tab_bar_frame)
+        tbf_lay.setContentsMargins(0, 2, 0, 0)
+        tbf_lay.setSpacing(3)
 
-        b_imp = QPushButton(" Nhập ảnh")
-        b_imp.setIcon(make_icon("import", "#ffffff", 15))
-        b_imp.setObjectName("AccentBtn")
-        b_imp.setFixedHeight(32)
-        b_imp.setToolTip("Nhập ảnh từ thẻ nhớ / ổ đĩa (Ctrl+G)")
-        b_imp.clicked.connect(self.open_import_dialog)
-        tl.addWidget(b_imp)
+        self.folder_tab_bar = FolderTabBar()
+        self.folder_tab_bar.setObjectName("FolderTabBar")
+        self.folder_tab_bar.setMovable(True)
+        self.folder_tab_bar.setTabsClosable(False)  # Custom high-contrast close button per tab!
+        self.folder_tab_bar.setExpanding(False)
+        self.folder_tab_bar.setDrawBase(False)
+        self.folder_tab_bar.setDocumentMode(True)
+        self.folder_tab_bar.setUsesScrollButtons(True)
+        self.folder_tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.folder_tab_bar.currentChanged.connect(self._on_tab_bar_changed)
+        self.folder_tab_bar.tabCloseRequested.connect(self.close_tab)
+        self.folder_tab_bar.tabMoved.connect(self._on_tab_moved)
 
-        self.btn_ai_studio = QPushButton(" Lọc AI Studio")
-        self.btn_ai_studio.setIcon(make_icon("sparkle", "#ffffff", 15))
-        self.btn_ai_studio.setObjectName("AnalyzeBtn")
-        self.btn_ai_studio.setCheckable(True)
-        self.btn_ai_studio.setFixedHeight(32)
-        self.btn_ai_studio.setToolTip("Mở không gian Lọc Ảnh AI Studio: Gom nhóm trùng, 7 điểm chất lượng, Approve -> Rejected & Học AI (Ctrl+J)")
-        self.btn_ai_studio.clicked.connect(self.toggle_ai_studio_workspace)
-        tl.addWidget(self.btn_ai_studio)
+        self.btn_new_tab = QPushButton()
+        self.btn_new_tab.setProperty("iconOnly", True)
+        self.btn_new_tab.setFixedSize(26, 26)
+        self.btn_new_tab.setIcon(make_icon("plus", "#cbd5e1", 14))
+        self.btn_new_tab.setToolTip("Mở thêm tab thư mục mới (Ctrl+N)")
+        self.btn_new_tab.clicked.connect(self.open_new_tab_dialog)
 
-        b_sort_mc = QPushButton(" Sắp xếp")
-        b_sort_mc.setIcon(make_icon("multicam", "#fbbf24", 15))
-        b_sort_mc.setFixedHeight(32)
-        b_sort_mc.setToolTip("Sắp xếp & đổi tên bộ ảnh nhiều máy (Ctrl+Shift+O)")
-        b_sort_mc.clicked.connect(self.open_multicam_dialog)
-        tl.addWidget(b_sort_mc)
+        tbf_lay.addWidget(self.folder_tab_bar, 0)
+        tbf_lay.addWidget(self.btn_new_tab)
+        tbf_lay.addStretch(1)
+        tl.addWidget(self.tab_bar_frame, 1)
 
-        b_num = QPushButton(" Lọc số")
-        b_num.setIcon(make_icon("hash_num", "#38bdf8", 15))
-        b_num.setFixedHeight(32)
-        b_num.setToolTip("Lọc ảnh theo danh sách số khách chọn Zalo/Messenger (Ctrl+Shift+L)")
-        b_num.clicked.connect(self.open_client_number_dialog)
-        tl.addWidget(b_num)
+        # Quiet Right System Utility Cluster
+        sys_wrap = QWidget()
+        sys_wrap.setStyleSheet("background: transparent;")
+        sys_lay = QHBoxLayout(sys_wrap)
+        sys_lay.setContentsMargins(0, 0, 0, 4)
+        sys_lay.setSpacing(5)
 
-        b_exp = QPushButton(" Xuất JPG Nét")
-        b_exp.setIcon(make_icon("export", "#090c10", 15))
-        b_exp.setObjectName("GoldBtn")
-        b_exp.setFixedHeight(32)
-        b_exp.setToolTip("Xuất JPG Siêu Nét Full-Res từ RAW thật + Chuẩn màu máy (Ctrl+Shift+S)")
-        b_exp.clicked.connect(self.open_export_jpg_dialog)
-        tl.addWidget(b_exp)
-
-        tl.addStretch()
-
-        self.btn_ai_models = QPushButton(" Tải AI 0/4")
-        self.btn_ai_models.setFixedHeight(30)
+        self.btn_ai_models = QPushButton(" AI 0/4")
+        self.btn_ai_models.setFixedHeight(27)
         self.btn_ai_models.clicked.connect(self.open_ai_models_dialog)
-        tl.addWidget(self.btn_ai_models)
+        sys_lay.addWidget(self.btn_ai_models)
 
         self.btn_update_pill = QPushButton(" Cập nhật")
-        self.btn_update_pill.setIcon(make_icon("update", "#cbd5e1", 14))
-        self.btn_update_pill.setFixedHeight(30)
-        self.btn_update_pill.setStyleSheet("border-radius: 14px; font-weight: 700; font-size: 11px; padding: 3px 11px;")
+        self.btn_update_pill.setIcon(make_icon("update", "#cbd5e1", 13))
+        self.btn_update_pill.setFixedHeight(27)
+        self.btn_update_pill.setStyleSheet("border-radius: 13px; font-weight: 700; font-size: 10.8px; padding: 2px 10px;")
         self.btn_update_pill.setToolTip("Kiểm tra & cập nhật phiên bản CNT Pick mới trong 1 chạm")
         self.btn_update_pill.clicked.connect(self.open_update_dialog)
-        tl.addWidget(self.btn_update_pill)
+        sys_lay.addWidget(self.btn_update_pill)
 
         self.btn_studio = QPushButton(f"  {self.settings.get('studio_name', 'CHU TOÀN')}  ")
-        self.btn_studio.setFixedHeight(30)
-        self.btn_studio.setStyleSheet("border-radius: 14px; font-weight: 800; font-size: 11px; padding: 3px 11px;")
+        self.btn_studio.setFixedHeight(27)
+        self.btn_studio.setStyleSheet("border-radius: 13px; font-weight: 700; font-size: 10.8px; padding: 2px 10px;")
         self.btn_studio.setToolTip("Bấm để mở Cài đặt Studio")
         self.btn_studio.clicked.connect(self.open_settings_dialog)
-        tl.addWidget(self.btn_studio)
-
-        b_ref = QPushButton()
-        b_ref.setProperty("iconOnly", True)
-        b_ref.setFixedSize(31, 31)
-        b_ref.setIcon(make_icon("refresh", "#cbd5e1", 16))
-        b_ref.setToolTip("Tải lại thư mục hiện tại")
-        b_ref.clicked.connect(self.reload_current_folder)
-        tl.addWidget(b_ref)
+        sys_lay.addWidget(self.btn_studio)
 
         b_bug = QPushButton()
         b_bug.setProperty("iconOnly", True)
-        b_bug.setFixedSize(31, 31)
-        b_bug.setIcon(make_icon("bug", "#f87171", 16))
-        b_bug.setToolTip("Báo lỗi & Chụp màn hình ngay trong app (đính kèm tối đa 3 ảnh)")
+        b_bug.setFixedSize(28, 28)
+        b_bug.setIcon(make_icon("bug", "#f87171", 15))
+        b_bug.setToolTip("Báo lỗi & Chụp màn hình ngay trong app (tối đa 3 ảnh)")
         b_bug.clicked.connect(self.open_bug_report_dialog)
-        tl.addWidget(b_bug)
+        sys_lay.addWidget(b_bug)
 
         b_set = QPushButton()
         b_set.setProperty("iconOnly", True)
-        b_set.setFixedSize(31, 31)
-        b_set.setIcon(make_icon("settings", "#cbd5e1", 16))
+        b_set.setFixedSize(28, 28)
+        b_set.setIcon(make_icon("settings", "#cbd5e1", 15))
         b_set.setToolTip("Cài đặt giao diện, chất lượng RAW, AI & ứng dụng chỉnh sửa")
         b_set.clicked.connect(self.open_settings_dialog)
-        tl.addWidget(b_set)
+        sys_lay.addWidget(b_set)
 
         b_hlp = QPushButton()
         b_hlp.setProperty("iconOnly", True)
-        b_hlp.setFixedSize(31, 31)
-        b_hlp.setIcon(make_icon("help", "#cbd5e1", 16))
-        b_hlp.setToolTip("Danh sách phím tắt nhanh (?)")
+        b_hlp.setFixedSize(28, 28)
+        b_hlp.setIcon(make_icon("help", "#cbd5e1", 15))
+        b_hlp.setToolTip("Bảng phím tắt nhanh 3 cột (?)")
         b_hlp.clicked.connect(lambda: self._run_modal_dialog(dlgs.ShortcutsDialog(self)))
-        tl.addWidget(b_hlp)
+        sys_lay.addWidget(b_hlp)
 
+        tl.addWidget(sys_wrap, 0)
         outer.addWidget(tb)
 
-        # ============== ROW 2: CALIBRATED FILTER & VIEW SUB-BAR (40px) ==============
+        # ============== ROW 2: UNIFIED NAVIGATION + WORKFLOW COMMAND BAR (40px) ==============
+        self.address_bar_frame = QFrame()
+        self.address_bar_frame.setObjectName("AddressBar")
+        self.address_bar_frame.setFixedHeight(40)
+        ab_lay = QHBoxLayout(self.address_bar_frame)
+        ab_lay.setContentsMargins(10, 5, 10, 5)
+        ab_lay.setSpacing(5)
+
+        self.btn_nav_back = QPushButton()
+        self.btn_nav_back.setProperty("iconOnly", True)
+        self.btn_nav_back.setFixedSize(27, 27)
+        self.btn_nav_back.setIcon(make_icon("back", "#cbd5e1", 14))
+        self.btn_nav_back.setToolTip("Quay lại thư mục trước (Alt+←)")
+        self.btn_nav_back.setEnabled(False)
+        self.btn_nav_back.clicked.connect(lambda: self._navigate_history(-1))
+
+        self.btn_nav_fwd = QPushButton()
+        self.btn_nav_fwd.setProperty("iconOnly", True)
+        self.btn_nav_fwd.setFixedSize(27, 27)
+        self.btn_nav_fwd.setIcon(make_icon("forward", "#cbd5e1", 14))
+        self.btn_nav_fwd.setToolTip("Đi tới thư mục sau (Alt+→)")
+        self.btn_nav_fwd.setEnabled(False)
+        self.btn_nav_fwd.clicked.connect(lambda: self._navigate_history(1))
+
+        self.btn_nav_up = QPushButton()
+        self.btn_nav_up.setProperty("iconOnly", True)
+        self.btn_nav_up.setFixedSize(27, 27)
+        self.btn_nav_up.setIcon(make_icon("up_dir", "#cbd5e1", 14))
+        self.btn_nav_up.setToolTip("Lên thư mục cha (Alt+↑)")
+        self.btn_nav_up.setEnabled(False)
+        self.btn_nav_up.clicked.connect(self._go_parent_folder)
+
+        b_ref = QPushButton()
+        b_ref.setProperty("iconOnly", True)
+        b_ref.setFixedSize(27, 27)
+        b_ref.setIcon(make_icon("refresh", "#cbd5e1", 14))
+        b_ref.setToolTip("Tải lại thư mục hiện tại")
+        b_ref.clicked.connect(self.reload_current_folder)
+
+        self.txt_address = AddressLineEdit()
+        self.txt_address.setFixedHeight(28)
+        self.txt_address.setMinimumWidth(190)
+        self.txt_address.setFont(mono_font(8.2, QFont.Weight.Normal))
+        self.txt_address.setPlaceholderText(r'Dán đường dẫn (vd: "E:\2026\T11") + Enter · Ctrl+Enter mở tab mới · Ctrl+L')
+        self.txt_address.navigate_requested.connect(self._on_address_submitted)
+        self.txt_address.escape_requested.connect(self._revert_address_and_focus)
+
+        ab_lay.addWidget(self.btn_nav_back)
+        ab_lay.addWidget(self.btn_nav_fwd)
+        ab_lay.addWidget(self.btn_nav_up)
+        ab_lay.addWidget(b_ref)
+        ab_lay.addWidget(self.txt_address, 1)
+        ab_lay.addSpacing(3)
+        ab_lay.addWidget(_vsep())
+        ab_lay.addSpacing(3)
+
+        # Chronological Studio Workflow: Mở / Nhập → Lọc AI → Quản lý (Sắp xếp · Lọc số) → Xuất JPG
+        b_open = QPushButton(" Mở")
+        b_open.setIcon(make_icon("folder", "#7dd3fc", 14))
+        b_open.setFixedHeight(29)
+        b_open.setToolTip("Mở thư mục ảnh RAW/JPG (Ctrl+O)")
+        b_open.clicked.connect(self.open_folder)
+        ab_lay.addWidget(b_open)
+
+        b_imp = QPushButton(" Nhập thẻ")
+        b_imp.setIcon(make_icon("import", "#38bdf8", 14))
+        b_imp.setFixedHeight(29)
+        b_imp.setToolTip("Nhập ảnh từ thẻ nhớ / ổ đĩa (Ctrl+G)")
+        b_imp.clicked.connect(self.open_import_dialog)
+        ab_lay.addWidget(b_imp)
+
+        self.btn_ai_studio = QPushButton(" Lọc AI Studio")
+        self.btn_ai_studio.setIcon(make_icon("sparkle", "#ffffff", 14))
+        self.btn_ai_studio.setObjectName("AnalyzeBtn")
+        self.btn_ai_studio.setCheckable(True)
+        self.btn_ai_studio.setFixedHeight(29)
+        self.btn_ai_studio.setToolTip("Mở không gian Lọc Ảnh AI Studio (Ctrl+J)")
+        self.btn_ai_studio.clicked.connect(self.toggle_ai_studio_workspace)
+        ab_lay.addWidget(self.btn_ai_studio)
+
+        b_sort_mc = QPushButton(" Sắp xếp")
+        b_sort_mc.setIcon(make_icon("multicam", "#fbbf24", 14))
+        b_sort_mc.setFixedHeight(29)
+        b_sort_mc.setToolTip("Sắp xếp & đổi tên bộ ảnh nhiều máy (Ctrl+Shift+O)")
+        b_sort_mc.clicked.connect(self.open_multicam_dialog)
+        ab_lay.addWidget(b_sort_mc)
+
+        b_num = QPushButton(" Lọc số")
+        b_num.setIcon(make_icon("hash_num", "#38bdf8", 14))
+        b_num.setFixedHeight(29)
+        b_num.setToolTip("Lọc ảnh theo số khách chọn Zalo/Messenger (Ctrl+Shift+L)")
+        b_num.clicked.connect(self.open_client_number_dialog)
+        ab_lay.addWidget(b_num)
+
+        b_exp = QPushButton(" Xuất JPG Nét")
+        b_exp.setIcon(make_icon("export", "#090c10", 14))
+        b_exp.setObjectName("GoldBtn")
+        b_exp.setFixedHeight(29)
+        b_exp.setToolTip("Xuất JPG Siêu Nét Full-Res từ RAW thật + Chuẩn màu máy (Ctrl+Shift+S)")
+        b_exp.clicked.connect(self.open_export_jpg_dialog)
+        ab_lay.addWidget(b_exp)
+
+        # ============== ROW 3: PURE GRID FILTER & DISPLAY CONTROL BAR (38px) ==============
         fb = QFrame()
         self.filter_bar = fb
         fb.setObjectName("FilterBar")
-        fb.setFixedHeight(40)
+        fb.setFixedHeight(38)
         fl = QHBoxLayout(fb)
-        fl.setContentsMargins(12, 5, 12, 5)
-        fl.setSpacing(7)
+        fl.setContentsMargins(10, 4, 10, 4)
+        fl.setSpacing(6)
 
         seg_box = QFrame()
         seg_box.setFixedHeight(28)
@@ -2214,7 +2462,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_ai = QComboBox()
         self.cmb_ai.setFixedHeight(28)
-        self.cmb_ai.setMinimumWidth(110)
+        self.cmb_ai.setMinimumWidth(102)
         self.cmb_ai.addItem("AI: Tất cả", "all")
         self.cmb_ai.addItem("✓ Ảnh Giữ", "ai_pass")
         self.cmb_ai.addItem("✕ Ảnh Loại", "ai_reject")
@@ -2231,12 +2479,12 @@ class MainWindow(QMainWindow):
         star_box.setFixedHeight(28)
         star_box.setStyleSheet("background-color: rgba(128,128,128,0.11); border-radius: 6px;")
         stl = QHBoxLayout(star_box)
-        stl.setContentsMargins(4, 2, 4, 2)
+        stl.setContentsMargins(5, 2, 5, 2)
         stl.setSpacing(2)
 
         self.chk_star_filter = QCheckBox()
         self.chk_star_filter.setChecked(False)
-        self.chk_star_filter.setToolTip("Bật / tạm tắt lọc theo sao (vẫn giữ các mức sao bạn đã chọn)")
+        self.chk_star_filter.setToolTip("Bật / tạm tắt lọc theo sao (vẫn giữ các mức sao đã chọn)")
         self.chk_star_filter.setStyleSheet("QCheckBox { padding: 0px 2px; spacing: 0px; } QCheckBox::indicator { width: 14px; height: 14px; }")
         self.chk_star_filter.toggled.connect(lambda _: self._on_star_filter_toggled())
         stl.addWidget(self.chk_star_filter)
@@ -2247,7 +2495,7 @@ class MainWindow(QMainWindow):
             bs.setProperty("starChip", True)
             bs.setCheckable(True)
             bs.setFixedHeight(22)
-            bs.setToolTip(f"Lọc ảnh {st_val} sao (bấm chọn nhiều mức cùng lúc, vd: 4 và 5★)")
+            bs.setToolTip(f"Lọc ảnh {st_val} sao (chọn nhiều mức cùng lúc, vd: 4 và 5★)")
             bs.clicked.connect(lambda checked=False, v=st_val: self._toggle_star_level(v, checked))
             self._star_btns[st_val] = bs
             stl.addWidget(bs)
@@ -2258,12 +2506,12 @@ class MainWindow(QMainWindow):
         col_box.setFixedHeight(28)
         col_box.setStyleSheet("background-color: rgba(128,128,128,0.11); border-radius: 6px;")
         cl_lay = QHBoxLayout(col_box)
-        cl_lay.setContentsMargins(4, 2, 5, 2)
-        cl_lay.setSpacing(3)
+        cl_lay.setContentsMargins(5, 2, 6, 2)
+        cl_lay.setSpacing(4)
 
         self.chk_color_filter = QCheckBox()
         self.chk_color_filter.setChecked(False)
-        self.chk_color_filter.setToolTip("Bật / tạm tắt lọc theo nhãn màu (vẫn giữ các màu bạn đã chọn)")
+        self.chk_color_filter.setToolTip("Bật / tạm tắt lọc theo nhãn màu (vẫn giữ các màu đã chọn)")
         self.chk_color_filter.setStyleSheet("QCheckBox { padding: 0px 2px; spacing: 0px; } QCheckBox::indicator { width: 14px; height: 14px; }")
         self.chk_color_filter.toggled.connect(lambda _: self._on_color_filter_toggled())
         cl_lay.addWidget(self.chk_color_filter)
@@ -2272,10 +2520,10 @@ class MainWindow(QMainWindow):
         for ck, (cn, _, chex) in reng.COLOR_LABELS.items():
             bc = QPushButton()
             bc.setCheckable(True)
-            bc.setFixedSize(18, 18)
-            bc.setToolTip(f"Lọc nhãn {cn} (bấm chọn nhiều màu cùng lúc)")
+            bc.setFixedSize(17, 17)
+            bc.setToolTip(f"Lọc nhãn {cn} (chọn nhiều màu cùng lúc)")
             bc.setStyleSheet(
-                f"QPushButton {{ background-color: {chex}; border-radius: 9px; border: 1.5px solid rgba(0,0,0,0.45); padding: 0px; min-height: 0px; }}"
+                f"QPushButton {{ background-color: {chex}; border-radius: 8px; border: 1.5px solid rgba(0,0,0,0.45); padding: 0px; min-height: 0px; }}"
                 f"QPushButton:hover {{ border: 2px solid #cbd5e1; }}"
                 f"QPushButton:checked {{ border: 2.5px solid #ffffff; }}"
             )
@@ -2285,10 +2533,10 @@ class MainWindow(QMainWindow):
 
         bc_none = QPushButton("∅")
         bc_none.setCheckable(True)
-        bc_none.setFixedSize(20, 20)
+        bc_none.setFixedSize(19, 19)
         bc_none.setToolTip("Lọc ảnh không có nhãn màu")
         bc_none.setStyleSheet(
-            "QPushButton { background: transparent; color: #94a3b8; border: 1px solid #334155; border-radius: 10px; padding: 0px; min-height: 0px; font-size: 10px; font-weight: 700; }"
+            "QPushButton { background: transparent; color: #94a3b8; border: 1px solid #334155; border-radius: 9px; padding: 0px; min-height: 0px; font-size: 10px; font-weight: 700; }"
             "QPushButton:hover { border-color: #94a3b8; color: #ffffff; }"
             "QPushButton:checked { background-color: #475569; border: 2px solid #ffffff; color: #ffffff; }"
         )
@@ -2299,7 +2547,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_ftype = QComboBox()
         self.cmb_ftype.setFixedHeight(28)
-        self.cmb_ftype.setMinimumWidth(116)
+        self.cmb_ftype.setMinimumWidth(110)
         self.cmb_ftype.addItem("RAW+JPG gộp", "paired")
         self.cmb_ftype.addItem("Tất cả file", "all")
         self.cmb_ftype.addItem("Chỉ RAW", "raw_only")
@@ -2313,8 +2561,8 @@ class MainWindow(QMainWindow):
         self.txt_search = QLineEdit()
         self.txt_search.setFixedHeight(28)
         self.txt_search.setPlaceholderText("Tìm tên ảnh...")
-        self.txt_search.setMinimumWidth(115)
-        self.txt_search.setMaximumWidth(185)
+        self.txt_search.setMinimumWidth(105)
+        self.txt_search.setMaximumWidth(175)
         self.txt_search.textChanged.connect(lambda _: self._apply_filters())
         self.txt_search.returnPressed.connect(self._restore_workspace_focus)
         fl.addWidget(self.txt_search)
@@ -2323,7 +2571,7 @@ class MainWindow(QMainWindow):
 
         self.cmb_sort = QComboBox()
         self.cmb_sort.setFixedHeight(28)
-        self.cmb_sort.setMinimumWidth(112)
+        self.cmb_sort.setMinimumWidth(108)
         self.cmb_sort.addItem("Ngày chụp ↑", "date_asc")
         self.cmb_sort.addItem("Ngày chụp ↓", "date_desc")
         self.cmb_sort.addItem("Tên file ↑", "name_asc")
@@ -2335,10 +2583,12 @@ class MainWindow(QMainWindow):
         self.sld_size = QSlider(Qt.Orientation.Horizontal)
         self.sld_size.setRange(150, 320)
         self.sld_size.setValue(int(self.settings.get("thumb_size", 200)))
-        self.sld_size.setFixedWidth(78)
+        self.sld_size.setFixedWidth(74)
         self.sld_size.setToolTip("Chỉnh kích thước ô ảnh trong lưới")
         self.sld_size.valueChanged.connect(self._on_thumb_size_changed)
         fl.addWidget(self.sld_size)
+
+        fl.addWidget(_vsep())
 
         b_cmp = QPushButton(" So sánh")
         b_cmp.setFixedHeight(28)
@@ -2355,97 +2605,12 @@ class MainWindow(QMainWindow):
         self.btn_info.toggled.connect(self._on_info_drawer_toggled)
         fl.addWidget(self.btn_info)
 
-        # ============== CHROME-STYLE FOLDER TAB BAR (34px) ==============
-        self.tab_bar_frame = QFrame()
-        self.tab_bar_frame.setObjectName("TabBarStrip")
-        self.tab_bar_frame.setFixedHeight(34)
-        tbf_lay = QHBoxLayout(self.tab_bar_frame)
-        tbf_lay.setContentsMargins(8, 4, 8, 0)
-        tbf_lay.setSpacing(4)
-
-        self.folder_tab_bar = FolderTabBar()
-        self.folder_tab_bar.setObjectName("FolderTabBar")
-        self.folder_tab_bar.setMovable(True)
-        self.folder_tab_bar.setTabsClosable(True)
-        self.folder_tab_bar.setExpanding(False)
-        self.folder_tab_bar.setDrawBase(False)
-        self.folder_tab_bar.setDocumentMode(True)
-        self.folder_tab_bar.setUsesScrollButtons(True)
-        self.folder_tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
-        self.folder_tab_bar.currentChanged.connect(self._on_tab_bar_changed)
-        self.folder_tab_bar.tabCloseRequested.connect(self.close_tab)
-        self.folder_tab_bar.tabMoved.connect(self._on_tab_moved)
-
-        self.btn_new_tab = QPushButton()
-        self.btn_new_tab.setProperty("iconOnly", True)
-        self.btn_new_tab.setFixedSize(26, 26)
-        self.btn_new_tab.setIcon(make_icon("plus", "#cbd5e1", 14))
-        self.btn_new_tab.setToolTip("Mở thêm tab thư mục mới (Ctrl+N)")
-        self.btn_new_tab.clicked.connect(self.open_new_tab_dialog)
-
-        tbf_lay.addWidget(self.folder_tab_bar, 0)
-        tbf_lay.addWidget(self.btn_new_tab)
-        tbf_lay.addStretch(1)
-
-        # ============== EXPLORER-STYLE ADDRESS & NAVIGATION BAR (34px) ==============
-        self.address_bar_frame = QFrame()
-        self.address_bar_frame.setObjectName("AddressBar")
-        self.address_bar_frame.setFixedHeight(34)
-        ab_lay = QHBoxLayout(self.address_bar_frame)
-        ab_lay.setContentsMargins(10, 3, 10, 3)
-        ab_lay.setSpacing(4)
-
-        self.btn_nav_back = QPushButton()
-        self.btn_nav_back.setProperty("iconOnly", True)
-        self.btn_nav_back.setFixedSize(26, 26)
-        self.btn_nav_back.setIcon(make_icon("back", "#cbd5e1", 14))
-        self.btn_nav_back.setToolTip("Quay lại thư mục trước (Alt+←)")
-        self.btn_nav_back.setEnabled(False)
-        self.btn_nav_back.clicked.connect(lambda: self._navigate_history(-1))
-
-        self.btn_nav_fwd = QPushButton()
-        self.btn_nav_fwd.setProperty("iconOnly", True)
-        self.btn_nav_fwd.setFixedSize(26, 26)
-        self.btn_nav_fwd.setIcon(make_icon("forward", "#cbd5e1", 14))
-        self.btn_nav_fwd.setToolTip("Đi tới thư mục sau (Alt+→)")
-        self.btn_nav_fwd.setEnabled(False)
-        self.btn_nav_fwd.clicked.connect(lambda: self._navigate_history(1))
-
-        self.btn_nav_up = QPushButton()
-        self.btn_nav_up.setProperty("iconOnly", True)
-        self.btn_nav_up.setFixedSize(26, 26)
-        self.btn_nav_up.setIcon(make_icon("up_dir", "#cbd5e1", 14))
-        self.btn_nav_up.setToolTip("Lên thư mục cha (Alt+↑)")
-        self.btn_nav_up.setEnabled(False)
-        self.btn_nav_up.clicked.connect(self._go_parent_folder)
-
-        self.txt_address = AddressLineEdit()
-        self.txt_address.setFixedHeight(26)
-        self.txt_address.setFont(mono_font(8.2, QFont.Weight.Normal))
-        self.txt_address.setPlaceholderText(r'Dán đường dẫn thư mục (vd: "E:\2026\T11") rồi nhấn Enter · Ctrl+Enter mở tab mới · Ctrl+L nhảy tới đây')
-        self.txt_address.navigate_requested.connect(self._on_address_submitted)
-        self.txt_address.escape_requested.connect(self._revert_address_and_focus)
-
-        self.btn_addr_go = QPushButton("Đi")
-        self.btn_addr_go.setFixedHeight(26)
-        self.btn_addr_go.setStyleSheet("padding: 2px 10px; font-size: 11px;")
-        self.btn_addr_go.setToolTip("Vào đường dẫn thư mục hiện tại (Enter) · Giữ Ctrl để mở ở tab mới")
-        self.btn_addr_go.clicked.connect(lambda: self._on_address_submitted(self.txt_address.text(), False))
-
-        ab_lay.addWidget(self.btn_nav_back)
-        ab_lay.addWidget(self.btn_nav_fwd)
-        ab_lay.addWidget(self.btn_nav_up)
-        ab_lay.addSpacing(4)
-        ab_lay.addWidget(self.txt_address, 1)
-        ab_lay.addWidget(self.btn_addr_go)
-
         # ============== MAIN WORKSPACE STACK (0 = Grid/Loupe | 1 = AI Photo Studio) ==============
         self.main_workspace_stack = QStackedWidget()
         grid_ws_page = QWidget()
         grid_ws_lay = QVBoxLayout(grid_ws_page)
         grid_ws_lay.setContentsMargins(0, 0, 0, 0)
         grid_ws_lay.setSpacing(0)
-        grid_ws_lay.addWidget(self.tab_bar_frame)
         grid_ws_lay.addWidget(self.address_bar_frame)
         grid_ws_lay.addWidget(fb)
 
@@ -2455,14 +2620,21 @@ class MainWindow(QMainWindow):
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
         self.splitter.handleDoubleClicked.connect(self._on_splitter_handle_dblclick)
 
-        # ---- Left Sidebar ----
+        # ---- Left Sidebar (FitWidthScrollArea — 0% Clipping, 0% Text Overlap!) ----
         self.left_sidebar = QFrame()
         self.left_sidebar.setObjectName("LeftSidebar")
-        self.left_sidebar.setMinimumWidth(160)
-        self.left_sidebar.setMaximumWidth(460)
-        sl_lay = QVBoxLayout(self.left_sidebar)
-        sl_lay.setContentsMargins(10, 12, 10, 10)
-        sl_lay.setSpacing(8)
+        self.left_sidebar.setMinimumWidth(215)
+        self.left_sidebar.setMaximumWidth(420)
+        ls_outer = QVBoxLayout(self.left_sidebar)
+        ls_outer.setContentsMargins(0, 0, 0, 0)
+        ls_outer.setSpacing(0)
+
+        self.left_scroll = SidebarFitScrollArea()
+        ls_host = QWidget()
+        ls_host.setStyleSheet("background: transparent;")
+        sl_lay = QVBoxLayout(ls_host)
+        sl_lay.setContentsMargins(10, 10, 10, 12)
+        sl_lay.setSpacing(7)
 
         h1 = QHBoxLayout()
         h1.setSpacing(6)
@@ -2470,13 +2642,13 @@ class MainWindow(QMainWindow):
         l_open = QLabel("THƯ MỤC ĐANG MỞ"); l_open.setObjectName("SectionTitle")
         self.btn_up_dir = QPushButton()
         self.btn_up_dir.setProperty("iconOnly", True)
-        self.btn_up_dir.setFixedSize(24, 24)
-        self.btn_up_dir.setIcon(make_icon("up_dir", "#94a3b8", 14))
+        self.btn_up_dir.setFixedSize(23, 23)
+        self.btn_up_dir.setIcon(make_icon("up_dir", "#94a3b8", 13))
         self.btn_up_dir.setStyleSheet(
             "QPushButton { background-color: rgba(148,163,184,0.08); border: 1px solid #283044; border-radius: 6px; }"
             "QPushButton:hover { background-color: rgba(59,130,246,0.20); border-color: #3b82f6; }"
         )
-        self.btn_up_dir.setToolTip("Lên thư mục cha")
+        self.btn_up_dir.setToolTip("Lên thư mục cha (Alt+↑)")
         self.btn_up_dir.clicked.connect(self._go_parent_folder)
         h1.addWidget(ic1); h1.addWidget(l_open); h1.addStretch(); h1.addWidget(self.btn_up_dir)
         sl_lay.addLayout(h1)
@@ -2485,23 +2657,26 @@ class MainWindow(QMainWindow):
         self.tree_box.setSpacing(2)
         sl_lay.addLayout(self.tree_box)
 
-        self.lbl_full_path = QLabel("Chưa mở thư mục nào")
-        self.lbl_full_path.setWordWrap(True)
-        self.lbl_full_path.setFont(mono_font(7.6, QFont.Weight.Normal))
-        self.lbl_full_path.setStyleSheet("color: #64748b; padding: 2px 4px; background: transparent;")
-        sl_lay.addWidget(self.lbl_full_path)
+        div_s1 = QFrame()
+        div_s1.setFrameShape(QFrame.Shape.HLine)
+        div_s1.setStyleSheet("background-color: #202532; max-height: 1px; border: none; margin: 3px 0;")
+        sl_lay.addWidget(div_s1)
 
         h2 = QHBoxLayout()
         h2.setSpacing(6)
         ic2 = QLabel(); ic2.setPixmap(make_icon("clock", "#94a3b8", 13).pixmap(13, 13))
         l_rec = QLabel("GẦN ĐÂY"); l_rec.setObjectName("SectionTitle")
         h2.addWidget(ic2); h2.addWidget(l_rec); h2.addStretch()
-        sl_lay.addSpacing(6)
         sl_lay.addLayout(h2)
 
         self.recent_box = QVBoxLayout()
         self.recent_box.setSpacing(2)
         sl_lay.addLayout(self.recent_box)
+
+        div_s2 = QFrame()
+        div_s2.setFrameShape(QFrame.Shape.HLine)
+        div_s2.setStyleSheet("background-color: #202532; max-height: 1px; border: none; margin: 3px 0;")
+        sl_lay.addWidget(div_s2)
 
         h3 = QHBoxLayout()
         h3.setSpacing(6)
@@ -2511,9 +2686,9 @@ class MainWindow(QMainWindow):
         b_drv_r.setProperty("iconOnly", True)
         b_drv_r.setFixedSize(22, 22)
         b_drv_r.setIcon(make_icon("refresh", "#94a3b8", 13))
+        b_drv_r.setToolTip("Làm mới danh sách ổ đĩa / thẻ nhớ")
         b_drv_r.clicked.connect(self._refresh_sidebar_recent_and_drives)
         h3.addWidget(ic3); h3.addWidget(l_drv); h3.addStretch(); h3.addWidget(b_drv_r)
-        sl_lay.addSpacing(6)
         sl_lay.addLayout(h3)
 
         self.drives_box = QVBoxLayout()
@@ -2521,25 +2696,8 @@ class MainWindow(QMainWindow):
         sl_lay.addLayout(self.drives_box)
 
         sl_lay.addStretch()
-
-        pro_card = QFrame()
-        pro_card.setObjectName("PanelCard")
-        pl = QVBoxLayout(pro_card)
-        pl.setContentsMargins(11, 10, 11, 10)
-        pl.setSpacing(5)
-        lp1 = QLabel("RAW SIÊU NÉT · MÀU MÁY")
-        lp1.setStyleSheet("color: #facc15; font-weight: 800; font-size: 10.5px; letter-spacing: 0.4px; border: none; background: transparent;")
-        lp2 = QLabel("Giải mã RAW thật 16-bit khớp màu máy ảnh + bộ 4 AI Local lọc ảnh.")
-        lp2.setWordWrap(True)
-        lp2.setStyleSheet("color: #94a3b8; font-size: 10.5px; border: none; background: transparent;")
-        b_exp_quick = QPushButton(" Xuất JPG Siêu Nét...")
-        b_exp_quick.setIcon(make_icon("export", "#ffffff", 13))
-        b_exp_quick.setObjectName("AccentBtn")
-        b_exp_quick.clicked.connect(self.open_export_jpg_dialog)
-        pl.addWidget(lp1)
-        pl.addWidget(lp2)
-        pl.addWidget(b_exp_quick)
-        sl_lay.addWidget(pro_card)
+        self.left_scroll.setWidget(ls_host)
+        ls_outer.addWidget(self.left_scroll, 1)
 
         # ---- Center Stack: 0 = Grid | 1 = Loupe | 2 = Compare ----
         self.center_stack = QStackedWidget()
@@ -2849,7 +3007,8 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setStretchFactor(2, 0)
         self.splitter.setStretchFactor(3, 0)
-        self.splitter.setSizes([self._left_sidebar_width, 960, self._right_drawer_width, 308])
+        self.splitter.setSizes([self._left_sidebar_width, 1080, 0, 0])
+        QTimer.singleShot(0, self._apply_saved_splitter_sizes)
         grid_ws_lay.addWidget(self.splitter, 1)
 
         self.main_workspace_stack.addWidget(grid_ws_page)
@@ -3246,13 +3405,14 @@ class MainWindow(QMainWindow):
     def _refresh_sidebar_tree(self):
         self._clear_layout(self.tree_box)
         if not self.current_folder:
-            self.lbl_full_path.setText("Chưa mở thư mục nào")
+            lb_e = QLabel("Chưa mở thư mục nào")
+            lb_e.setStyleSheet("color: #64748b; font-size: 11px; padding: 4px 6px; background: transparent;")
+            self.tree_box.addWidget(lb_e)
             if hasattr(self, "btn_up_dir"):
                 self.btn_up_dir.setEnabled(False)
             return
 
         abs_p = os.path.abspath(self.current_folder)
-        self.lbl_full_path.setText(abs_p)
         if hasattr(self, "btn_up_dir"):
             parent = os.path.dirname(abs_p.rstrip("\\/"))
             self.btn_up_dir.setEnabled(bool(parent and os.path.normcase(parent) != os.path.normcase(abs_p)))
@@ -3281,22 +3441,20 @@ class MainWindow(QMainWindow):
     def _refresh_sidebar_recent_and_drives(self):
         self._clear_layout(self.recent_box)
         recents = self.settings.get("recent_folders", [])
-        for fp in recents[:5]:
+        for fp in recents[:6]:
             nm = os.path.basename(fp.rstrip("\\/")) or fp
             parent = os.path.dirname(fp)
-            b = SidebarNavButton(f" {nm}\n {parent}", fp)
-            b.setIcon(make_icon("folder", "#eab308", 14))
-            b.clicked.connect(lambda checked=False, p=fp: self.load_folder(p))
-            b.clicked_new_tab.connect(self.open_folder_in_new_tab)
-            self.recent_box.addWidget(b)
+            row = RecentFolderRow(nm, parent, fp)
+            row.clicked.connect(self.load_folder)
+            row.clicked_new_tab.connect(self.open_folder_in_new_tab)
+            self.recent_box.addWidget(row)
 
         self._clear_layout(self.drives_box)
         for root_p, lbl, is_rem in reng.list_system_drives():
-            b = SidebarNavButton(f" {lbl}", root_p)
-            b.setIcon(make_icon("sdcard" if is_rem else "drive", "#38bdf8" if is_rem else "#94a3b8", 14))
-            b.clicked.connect(lambda checked=False, rp=root_p: self._open_drive_picker(rp, new_tab=False))
-            b.clicked_new_tab.connect(lambda rp=root_p: self._open_drive_picker(rp, new_tab=True))
-            self.drives_box.addWidget(b)
+            drow = DriveNavRow(lbl, root_p, is_removable=is_rem)
+            drow.clicked.connect(lambda rp=root_p: self._open_drive_picker(rp, new_tab=False))
+            drow.clicked_new_tab.connect(lambda rp=root_p: self._open_drive_picker(rp, new_tab=True))
+            self.drives_box.addWidget(drow)
 
     def _open_drive_picker(self, drive_root: str, new_tab: bool = False):
         d = QFileDialog.getExistingDirectory(self, f"Chọn thư mục ảnh trong {drive_root}", drive_root)
@@ -3314,7 +3472,7 @@ class MainWindow(QMainWindow):
     def _on_splitter_moved(self, pos: int, index: int):
         sizes = self.splitter.sizes()
         if len(sizes) >= 4:
-            if self.left_sidebar.isVisible() and sizes[0] >= 160:
+            if self.left_sidebar.isVisible() and sizes[0] >= 215:
                 self._left_sidebar_width = int(sizes[0])
                 self.settings["left_sidebar_width"] = self._left_sidebar_width
             if self.right_drawer.isVisible() and sizes[2] >= 210:
@@ -3326,7 +3484,7 @@ class MainWindow(QMainWindow):
         if len(sizes) < 4:
             return
         if handle_idx == 1 and self.left_sidebar.isVisible():
-            default_l = 225
+            default_l = 242
             delta = sizes[0] - default_l
             sizes[0] = default_l
             sizes[1] = max(300, sizes[1] + delta)
@@ -3352,7 +3510,27 @@ class MainWindow(QMainWindow):
 
     def _tab_display_label(self, folder: str) -> str:
         nm = os.path.basename(folder.rstrip("\\/")) or folder
-        return nm if len(nm) <= 24 else nm[:22] + "…"
+        return nm if len(nm) <= 22 else nm[:20] + "…"
+
+    def _add_styled_tab(self, folder: str) -> int:
+        idx = self.folder_tab_bar.addTab(self._tab_display_label(folder))
+        self.folder_tab_bar.setTabToolTip(idx, folder)
+        b_x = QPushButton()
+        b_x.setProperty("tabCloseBtn", True)
+        b_x.setFixedSize(18, 18)
+        b_x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        b_x.setIcon(make_icon("x_close", "#cbd5e1", 10))
+        b_x.setIconSize(QSize(10, 10))
+        b_x.setToolTip("Đóng tab này (Ctrl+W)")
+        b_x.clicked.connect(lambda _=False, btn=b_x: self._close_tab_by_button(btn))
+        self.folder_tab_bar.setTabButton(idx, QTabBar.ButtonPosition.RightSide, b_x)
+        return idx
+
+    def _close_tab_by_button(self, btn: QPushButton):
+        for i in range(self.folder_tab_bar.count()):
+            if self.folder_tab_bar.tabButton(i, QTabBar.ButtonPosition.RightSide) is btn:
+                self.close_tab(i)
+                return
 
     def _save_current_tab_snapshot(self):
         if 0 <= self._active_tab_idx < len(self._tabs):
@@ -3412,8 +3590,7 @@ class MainWindow(QMainWindow):
         new_idx = len(self._tabs) - 1
 
         self._switching_tabs = True
-        self.folder_tab_bar.addTab(self._tab_display_label(abs_f))
-        self.folder_tab_bar.setTabToolTip(new_idx, abs_f)
+        self._add_styled_tab(abs_f)
         self.folder_tab_bar.setCurrentIndex(new_idx)
         self._active_tab_idx = new_idx
         self._switching_tabs = False
@@ -3426,6 +3603,8 @@ class MainWindow(QMainWindow):
     def _on_tab_bar_changed(self, idx: int):
         if self._switching_tabs:
             return
+        if self._is_in_ai_studio():
+            self.switch_main_workspace(0)
         self.switch_to_tab(idx)
 
     def switch_to_tab(self, idx: int):
@@ -3619,8 +3798,7 @@ class MainWindow(QMainWindow):
         for i, fp in enumerate(saved):
             abs_p = os.path.abspath(fp)
             self._tabs.append(FolderTabState(folder=abs_p))
-            self.folder_tab_bar.addTab(self._tab_display_label(abs_p))
-            self.folder_tab_bar.setTabToolTip(i, abs_p)
+            self._add_styled_tab(abs_p)
         self._active_tab_idx = -1
         self._switching_tabs = False
         self.switch_to_tab(act_idx)
@@ -3729,8 +3907,7 @@ class MainWindow(QMainWindow):
         if not self._tabs:
             self._switching_tabs = True
             self._tabs.append(FolderTabState(folder=abs_f))
-            self.folder_tab_bar.addTab(self._tab_display_label(abs_f))
-            self.folder_tab_bar.setTabToolTip(0, abs_f)
+            self._add_styled_tab(abs_f)
             self.folder_tab_bar.setCurrentIndex(0)
             self._active_tab_idx = 0
             self._switching_tabs = False
@@ -5103,8 +5280,7 @@ class MainWindow(QMainWindow):
             if not self._tabs:
                 self._switching_tabs = True
                 self._tabs.append(FolderTabState(folder=self.current_folder, items=list(self.items)))
-                self.folder_tab_bar.addTab(self._tab_display_label(self.current_folder))
-                self.folder_tab_bar.setTabToolTip(0, self.current_folder)
+                self._add_styled_tab(self.current_folder)
                 self.folder_tab_bar.setCurrentIndex(0)
                 self._active_tab_idx = 0
                 self._switching_tabs = False

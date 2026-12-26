@@ -49,7 +49,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.5.0"
+APP_VERSION_STR = "6.5.1"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {
@@ -207,7 +207,7 @@ class ConfigManager:
         "quicklook_space_explorer": True,
         "autostart_tray": False,
         "loupe_fullscreen": True,
-        "left_sidebar_width": 225,
+        "left_sidebar_width": 242,
         "right_drawer_width": 272,
         "open_tabs": [],
         "active_tab_index": 0,
