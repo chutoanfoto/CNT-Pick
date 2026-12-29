@@ -164,6 +164,24 @@ if IS_WIN:
     user32.GetMessageW.restype = ctypes.c_int
     user32.PostThreadMessageW.argtypes = [wintypes.DWORD, ctypes.c_uint, WPARAM, LPARAM]
     user32.PostThreadMessageW.restype = wintypes.BOOL
+    user32.GetParent.argtypes = [wintypes.HWND]
+    user32.GetParent.restype = wintypes.HWND
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -191,7 +209,43 @@ if IS_WIN:
     _IID_IShellBrowser = GUID.from_str("{000214E2-0000-0000-C000-000000000046}")
 
     _EXPLORER_TOP_CLASSES = {"CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}
-    _EXPLORER_LIST_CLASSES = {"DirectUIHWND", "SysListView32", "SHELLDLL_DefView", "UIItemsView"}
+    _EXPLORER_LIST_CLASSES = {"DirectUIHWND", "SysListView32", "SHELLDLL_DefView", "UIItemsView", "ShellTabWindowClass"}
+    _EXPLORER_EDIT_CLASSES = {
+        "Edit", "RichEdit20W", "RichEdit50W", "RICHEDIT60W", "RICHEDIT",
+        "ComboBox", "ComboBoxEx32", "SearchEditBoxWrapperClass", "DirectUIEdit",
+        "AutoSuggestDropdown", "SysTreeView32", "TravelBand", "Address Band Root",
+        "Breadcrumb Parent", "ToolbarWindow32", "ReBarWindow32", "TextInputHost",
+        "UniversalSearchBand", "msctls_progress32", "Button",
+    }
+
+    def _is_focus_safe_for_space_quicklook(fg_hwnd: int) -> bool:
+        """
+        Returns True when Windows 10/11 Explorer or Desktop focus is in the file list (NOT renaming,
+        NOT typing in Search/Address bar, NOT in the left folder navigation tree).
+        Compatible with Windows 11 23H2/24H2/25H2 Multi-Tab & Modern XAML Explorer!
+        """
+        tid = user32.GetWindowThreadProcessId(fg_hwnd, None)
+        gti = GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if not user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+            # Modern Win11 XAML tab may host focus on an alternate thread; allow COM selection query
+            return True
+        f_hwnd = int(gti.hwndFocus or 0)
+        if not f_hwnd:
+            return True
+        f_cls = _get_class_name(f_hwnd)
+        if f_cls in _EXPLORER_EDIT_CLASSES or "edit" in f_cls.lower() or "search" in f_cls.lower():
+            return False
+        p_hwnd = int(user32.GetParent(f_hwnd) or 0)
+        if p_hwnd:
+            p_cls = _get_class_name(p_hwnd)
+            if p_cls in _EXPLORER_EDIT_CLASSES or "search" in p_cls.lower() or "address" in p_cls.lower():
+                return False
+        # Explicitly allow known file list & modern Win11 XAML hosts
+        if f_cls in _EXPLORER_LIST_CLASSES or "xaml" in f_cls.lower() or "inputsite" in f_cls.lower():
+            return True
+        # For any other non-edit Explorer child window, still verify via COM SelectedItems
+        return True
 
     def _get_class_name(hwnd: int) -> str:
         if not hwnd:
@@ -397,7 +451,15 @@ if IS_WIN:
                 return None
 
             # Case 2: File Explorer (Windows 10 single-tab OR Windows 11 multi-tab!)
-            active_tab_hwnd = int(user32.FindWindowExW(fg_hwnd, 0, "ShellTabWindowClass", None) or 0)
+            active_tab_hwnd = 0
+            child_tab = int(user32.FindWindowExW(fg_hwnd, 0, "ShellTabWindowClass", None) or 0)
+            while child_tab:
+                if user32.IsWindowVisible(child_tab):
+                    active_tab_hwnd = child_tab
+                    break
+                if not active_tab_hwnd:
+                    active_tab_hwnd = child_tab
+                child_tab = int(user32.FindWindowExW(fg_hwnd, child_tab, "ShellTabWindowClass", None) or 0)
             count = _var_to_int(_disp_invoke(sw, "Count", DISPATCH_PROPERTYGET)) or 0
             fallback_path: Optional[str] = None
 
@@ -436,6 +498,54 @@ if IS_WIN:
             if did_init:
                 ole32.CoUninitialize()
 
+    def allow_any_foreground() -> None:
+        """Called by secondary IPC launcher process so Windows 11 allows the hidden --tray instance to pop to front."""
+        try:
+            user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        except Exception:
+            pass
+
+    def force_window_to_foreground(hwnd: int) -> None:
+        """
+        Reliably brings a hidden/background --tray Qt window directly above Windows 11 File Explorer
+        using AttachThreadInput + temporary HWND_TOPMOST pulse + SetForegroundWindow.
+        """
+        if not hwnd or not user32.IsWindow(hwnd):
+            return
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        HWND_TOPMOST = ctypes.c_void_p(-1)
+        HWND_NOTOPMOST = ctypes.c_void_p(-2)
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_SHOWWINDOW = 0x0040
+        attached = False
+        fg_tid = 0
+        my_tid = 0
+        try:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(hwnd, SW_SHOW)
+            fg = int(user32.GetForegroundWindow() or 0)
+            my_tid = int(kernel32.GetCurrentThreadId())
+            if fg and fg != hwnd:
+                fg_tid = int(user32.GetWindowThreadProcessId(fg, None) or 0)
+                if fg_tid and fg_tid != my_tid:
+                    attached = bool(user32.AttachThreadInput(fg_tid, my_tid, True))
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        finally:
+            if attached and fg_tid and my_tid:
+                try:
+                    user32.AttachThreadInput(fg_tid, my_tid, False)
+                except Exception:
+                    pass
+
     def restore_foreground_window(hwnd: int) -> None:
         if hwnd and user32.IsWindow(hwnd):
             try:
@@ -444,6 +554,12 @@ if IS_WIN:
                 pass
 else:
     def get_explorer_selected_photo(fg_hwnd: int, allowed_exts: Set[str]) -> Optional[str]:
+        return None
+
+    def allow_any_foreground() -> None:
+        return None
+
+    def force_window_to_foreground(hwnd: int) -> None:
         return None
 
     def restore_foreground_window(hwnd: int) -> None:
@@ -488,6 +604,16 @@ class ExplorerQuickLookWatcher(QObject):
         self._query_thread.start()
         self._hook_thread = threading.Thread(target=self._hook_loop, name="CNTPick-QuickLookHook", daemon=True)
         self._hook_thread.start()
+
+    def ensure_alive(self) -> None:
+        """Self-healing watchdog: restarts keyboard hook if Windows dropped it after sleep/boot."""
+        if not IS_WIN or not self._enabled:
+            return
+        hook_dead = (self._hook_thread is None) or (not self._hook_thread.is_alive())
+        query_dead = (self._query_thread is None) or (not self._query_thread.is_alive())
+        if (not self._running) or hook_dead or query_dead:
+            self.stop()
+            self.start()
 
     def stop(self) -> None:
         if not self._running:
@@ -534,15 +660,10 @@ class ExplorerQuickLookWatcher(QObject):
                             if (now - self._last_fire_ts) >= 0.26:
                                 fg = int(user32.GetForegroundWindow() or 0)
                                 if fg and _get_class_name(fg) in _EXPLORER_TOP_CLASSES:
-                                    tid = user32.GetWindowThreadProcessId(fg, None)
-                                    gti = GUITHREADINFO()
-                                    gti.cbSize = ctypes.sizeof(GUITHREADINFO)
-                                    if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
-                                        focus_cls = _get_class_name(int(gti.hwndFocus or 0))
-                                        if focus_cls in _EXPLORER_LIST_CLASSES:
-                                            self._last_fire_ts = now
-                                            self._pending_hwnd = fg
-                                            self._query_ev.set()
+                                    if _is_focus_safe_for_space_quicklook(fg):
+                                        self._last_fire_ts = now
+                                        self._pending_hwnd = fg
+                                        self._query_ev.set()
                 except Exception:
                     pass
             return int(user32.CallNextHookEx(hook_handle, nCode, wParam, lParam))

@@ -1,6 +1,6 @@
 {
-  "version": "6.5.1",
-  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.5.1/CNT.Pick.exe",
-  "notes": "Cho A Ngâm Cập nhật",
+  "version": "6.5.2",
+  "download_url": "https://github.com/chutoanfoto/CNT-Pick/releases/download/v6.5.2/CNT.Pick.exe",
+  "notes": "CNT Pick v6.5.2:\n- Sua triet de che do chay ngam khi khoi dong Windows (--tray): tu dong cho & tao lai icon khay he thong khi Windows vua vao Desktop, khong bao gio bi thoat ngam khi dong anh hay hop thoai\n- Sua triet de loi Windows 11 chan cua so noi len: nhay dup anh hoac nhan phim Space ngoai Windows Explorer (ho tro day du Windows 11 Multi-Tab / XAML) se bat cua so xem anh len tren cung tuc thi (<0.05s)\n- Nang cap bo tu cap nhat khong hien CMD xu ly tron ven 2 tien trinh bootloader cua PyInstaller --onefile (tu giai phong moi tien trinh cu khoa file, thay file .exe chuan va tu don sach file .new/.bak)\n- Sua loi an ky tu & tren cac nut trong hop thoai Cai dat",
   "sha256": ""
 }

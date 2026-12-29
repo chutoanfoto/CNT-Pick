@@ -37,46 +37,128 @@ def _clean_pyi_env_early() -> Dict[str, str]:
     return env
 
 
+def _wait_and_kill_pid_win32(pid_val: int, timeout_ms: int = 6000) -> None:
+    if not sys.platform.startswith("win") or pid_val <= 0:
+        return
+    try:
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        PROCESS_TERMINATE = 0x0001
+        WAIT_OBJECT_0 = 0x00000000
+        h_proc = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, int(pid_val))
+        if h_proc:
+            rc = ctypes.windll.kernel32.WaitForSingleObject(h_proc, int(timeout_ms))
+            if rc != WAIT_OBJECT_0:
+                ctypes.windll.kernel32.TerminateProcess(h_proc, 0)
+                ctypes.windll.kernel32.WaitForSingleObject(h_proc, 2500)
+            ctypes.windll.kernel32.CloseHandle(h_proc)
+    except Exception:
+        pass
+
+
+def _close_other_processes_locking_exe_win32(target_exe: str, exclude_pids: Set[int]) -> None:
+    """Pure-ctypes Win32 Toolhelp32 scan (0% CMD) to release any stale CNT Pick.exe locking target_exe."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_TERMINATE = 0x0001
+        SYNCHRONIZE = 0x00100000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return
+        norm_target = os.path.normcase(os.path.abspath(target_exe))
+        target_base = os.path.basename(norm_target)
+        to_close: List[int] = []
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+            while ok:
+                pid_i = int(pe.th32ProcessID)
+                if pid_i > 0 and pid_i not in exclude_pids and pe.szExeFile.lower() == target_base:
+                    h_q = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_i)
+                    if h_q:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            sz = wintypes.DWORD(1024)
+                            if k32.QueryFullProcessImageNameW(h_q, 0, buf, ctypes.byref(sz)):
+                                if os.path.normcase(os.path.abspath(buf.value)) == norm_target:
+                                    to_close.append(pid_i)
+                        finally:
+                            k32.CloseHandle(h_q)
+                ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(snap))
+
+        for pid_i in to_close:
+            _wait_and_kill_pid_win32(pid_i, timeout_ms=1200)
+    except Exception:
+        pass
+
+
 def _handle_early_self_update_cli() -> None:
     """
     Runs BEFORE importing Qt/OpenCV/rawpy when CNT Pick.exe.new is invoked with:
-      --apply-self-update <old_pid> <target_exe_path>
-    Because CNT Pick.exe is a Win32 GUI-subsystem binary (--windowed), Windows NEVER opens
-    any CMD or terminal window!
+      --apply-self-update <old_pid> <old_ppid> <target_exe_path>
+      (also backwards-compatible with 2-arg: --apply-self-update <old_pid> <target_exe_path>)
+    Zero CMD windows, handles PyInstaller --onefile dual-process bootloader locks cleanly!
     """
     if "--apply-self-update" not in sys.argv:
         return
     try:
         idx = sys.argv.index("--apply-self-update")
-        old_pid = int(sys.argv[idx + 1])
-        target_exe = os.path.abspath(sys.argv[idx + 2])
+        rem = sys.argv[idx + 1:]
+        if len(rem) >= 3 and rem[1].isdigit():
+            old_pid = int(rem[0])
+            old_ppid = int(rem[1])
+            target_exe = os.path.abspath(rem[2])
+        else:
+            old_pid = int(rem[0])
+            old_ppid = 0
+            target_exe = os.path.abspath(rem[1])
     except Exception:
         os._exit(1)
 
     cur_new_exe = os.path.abspath(sys.executable)
     bak_exe = target_exe + ".bak"
+    my_pids = {os.getpid(), os.getppid()}
 
-    # 1. Wait cleanly for old PID to exit via native Win32 API (0 child processes, 0 console!)
-    if sys.platform.startswith("win") and old_pid > 0:
-        try:
-            import ctypes
-            SYNCHRONIZE = 0x00100000
-            PROCESS_TERMINATE = 0x0001
-            h_proc = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, False, old_pid)
-            if h_proc:
-                WAIT_OBJECT_0 = 0x00000000
-                rc = ctypes.windll.kernel32.WaitForSingleObject(h_proc, 7000)
-                if rc != WAIT_OBJECT_0:
-                    ctypes.windll.kernel32.TerminateProcess(h_proc, 0)
-                    ctypes.windll.kernel32.WaitForSingleObject(h_proc, 2500)
-                ctypes.windll.kernel32.CloseHandle(h_proc)
-        except Exception:
-            time.sleep(1.5)
+    # 1. Wait cleanly for BOTH old Python child PID and old PyInstaller parent bootloader PID
+    if old_pid > 0 and old_pid not in my_pids:
+        _wait_and_kill_pid_win32(old_pid, timeout_ms=6500)
+    if old_ppid > 0 and old_ppid not in my_pids:
+        _wait_and_kill_pid_win32(old_ppid, timeout_ms=4500)
+
+    # 2. Ensure NO other stale CNT Pick.exe background instance is locking target_exe
+    _close_other_processes_locking_exe_win32(target_exe, exclude_pids=my_pids)
     time.sleep(0.35)
 
-    # 2. Atomically replace target_exe with cur_new_exe (with .bak rollback safety)
+    # 3. Atomically replace target_exe with cur_new_exe (with .bak rollback safety + MZ verification)
     replaced = False
-    for _ in range(30):
+    for attempt in range(35):
         try:
             if os.path.exists(bak_exe):
                 try:
@@ -87,9 +169,13 @@ def _handle_early_self_update_cli() -> None:
                 os.replace(target_exe, bak_exe)
             shutil.copy2(cur_new_exe, target_exe)
             if os.path.isfile(target_exe) and os.path.getsize(target_exe) >= 1_000_000:
-                replaced = True
-                break
+                with open(target_exe, "rb") as vf:
+                    if vf.read(2) == b"MZ":
+                        replaced = True
+                        break
         except Exception:
+            if attempt in (6, 15):
+                _close_other_processes_locking_exe_win32(target_exe, exclude_pids=my_pids)
             time.sleep(0.30)
 
     if not replaced:
@@ -105,7 +191,7 @@ def _handle_early_self_update_cli() -> None:
         except Exception:
             pass
 
-    # 3. Relaunch updated CNT Pick.exe cleanly & tell it to delete the temporary .new file
+    # 4. Relaunch updated CNT Pick.exe cleanly & pass --cleanup-update so .new/.bak vanish cleanly
     try:
         relaunch_exe = target_exe if os.path.isfile(target_exe) else cur_new_exe
         args = [relaunch_exe]
@@ -122,7 +208,6 @@ def _handle_early_self_update_cli() -> None:
     except Exception:
         pass
     os._exit(0)
-
 
 _handle_early_self_update_cli()
 
@@ -2047,11 +2132,23 @@ class MainWindow(QMainWindow):
             self._ensure_ai_cull_workspace()
             self.refresh_ai_models_pill()
             self._refresh_sidebar_recent_and_drives()
+        self._tray_retry_count: int = 0
+        self._tray_retry_timer = QTimer(self)
+        self._tray_retry_timer.setInterval(1500)
+        self._tray_retry_timer.timeout.connect(self._retry_system_tray)
+
         self._quicklook_watcher = eql.ExplorerQuickLookWatcher(reng.ALL_PHOTO_EXTENSIONS, self)
         self._quicklook_watcher.photo_quicklook_requested.connect(self._on_explorer_quicklook)
         self._quicklook_watcher.set_enabled(bool(self.settings.get("quicklook_space_explorer", True)))
+        self._bg_watchdog_timer = QTimer(self)
+        self._bg_watchdog_timer.setInterval(20000)
+        self._bg_watchdog_timer.timeout.connect(self._on_bg_watchdog_tick)
+        self._bg_watchdog_timer.start()
+
         self._setup_system_tray()
+        self._sync_app_quit_policy()
         self._fit_window()
+        QTimer.singleShot(1200, self._sync_windows_integration_paths)
 
         app_inst = QApplication.instance()
         if app_inst is not None:
@@ -2169,6 +2266,9 @@ class MainWindow(QMainWindow):
                 self._tray_act_quicklook.blockSignals(True)
                 self._tray_act_quicklook.setChecked(ql_on)
                 self._tray_act_quicklook.blockSignals(False)
+        self._sync_app_quit_policy()
+        if bool(self.settings.get("minimize_to_tray", False)) and self._tray_icon is None:
+            self._setup_system_tray()
         self.refresh_ai_models_pill()
         self._update_status_bar()
 
@@ -5368,6 +5468,33 @@ class MainWindow(QMainWindow):
                 self.current_index = hit_idx
                 self.open_loupe_view()
 
+    def _sync_app_quit_policy(self):
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            keep_bg = bool(self.settings.get("minimize_to_tray", False) or self.settings.get("autostart_tray", False))
+            app_inst.setQuitOnLastWindowClosed(not keep_bg)
+
+    def _sync_windows_integration_paths(self):
+        """Silently keeps Registry Run (--tray) & Viewer command synced to current CNT Pick.exe path."""
+        if not sys.platform.startswith("win") or not getattr(sys, "frozen", False):
+            return
+        try:
+            if bool(self.settings.get("autostart_tray", False)):
+                qdev.set_windows_autostart(True)
+            if qdev.is_registered_windows_viewer():
+                qdev.register_windows_image_viewer()
+        except Exception:
+            pass
+
+    def _on_bg_watchdog_tick(self):
+        if self._tray_icon is None and QSystemTrayIcon.isSystemTrayAvailable():
+            self._setup_system_tray()
+        elif self._tray_icon is not None and (not self._tray_icon.isVisible()) and QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_icon.show()
+        if hasattr(self, "_quicklook_watcher") and self._quicklook_watcher is not None:
+            if bool(self.settings.get("quicklook_space_explorer", True)):
+                self._quicklook_watcher.ensure_alive()
+
     def bring_to_front(self):
         if self.isHidden():
             self.show()
@@ -5375,13 +5502,35 @@ class MainWindow(QMainWindow):
             self.showNormal()
         self.raise_()
         self.activateWindow()
-        QTimer.singleShot(30, self._restore_workspace_focus)
+        try:
+            eql.force_window_to_foreground(int(self.winId()))
+        except Exception:
+            pass
+        QTimer.singleShot(35, self._restore_workspace_focus)
+
+    def _retry_system_tray(self):
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            self._tray_retry_timer.stop()
+            return
+        self._tray_retry_count += 1
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self._setup_system_tray()
+            if self._tray_icon is not None:
+                self._tray_retry_timer.stop()
+        elif self._tray_retry_count >= 40:
+            self._tray_retry_timer.stop()
 
     def _setup_system_tray(self):
+        if self._tray_icon is not None:
+            if not self._tray_icon.isVisible() and QSystemTrayIcon.isSystemTrayAvailable():
+                self._tray_icon.show()
+            return
         if not QSystemTrayIcon.isSystemTrayAvailable():
+            if not self._tray_retry_timer.isActive():
+                self._tray_retry_timer.start()
             return
         tray = QSystemTrayIcon(make_icon("logo", "#ffffff", 32), self)
-        tray.setToolTip(f"CNT Pick v{reng.APP_VERSION_STR} — Nháy đúp ảnh ngoài Windows để xem tức thì")
+        tray.setToolTip(f"CNT Pick v{reng.APP_VERSION_STR} — Nháy đúp ảnh hoặc nhấn Space để xem tức thì")
         menu = QMenu()
         menu.addAction("Mở CNT Pick Studio", lambda: (self.exit_viewer_to_studio() if self._viewer_mode else None, self.bring_to_front()))
         act_ql = menu.addAction("Nhấn Space xem nhanh ngoài Windows")
@@ -5462,17 +5611,17 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if (
             (not self._force_quit_flag)
-            and bool(self.settings.get("minimize_to_tray", False))
-            and self._tray_icon is not None
-            and self._tray_icon.isVisible()
+            and bool(self.settings.get("minimize_to_tray", False) or self.settings.get("autostart_tray", False))
         ):
+            if self._tray_icon is None:
+                self._setup_system_tray()
             if self._loupe_in_fullscreen:
                 self._exit_loupe_fullscreen()
             self._save_tabs_to_settings()
             event.ignore()
             self.hide()
             self.raw_decoder.clear_cache()
-            if not self._tray_notified_once:
+            if (not self._tray_notified_once) and self._tray_icon is not None and self._tray_icon.isVisible():
                 self._tray_notified_once = True
                 self._tray_icon.showMessage(
                     "CNT Pick đang chạy nền sẵn sàng",
@@ -5504,12 +5653,13 @@ IPC_SERVER_NAME = "ChuToanFoto_CNTPick_SingleInstance_v6"
 def _send_to_running_instance(payload_str: str) -> bool:
     sock = QLocalSocket()
     sock.connectToServer(IPC_SERVER_NAME)
-    if not sock.waitForConnected(220):
+    if not sock.waitForConnected(380):
         return False
+    eql.allow_any_foreground()
     payload = (payload_str or "__SHOW_STUDIO__").encode("utf-8")
     sock.write(payload)
     sock.flush()
-    sock.waitForBytesWritten(350)
+    sock.waitForBytesWritten(450)
     sock.disconnectFromServer()
     return True
 
@@ -5534,12 +5684,15 @@ def main():
         raw_args = raw_args[:c_i] + raw_args[c_i + 2:]
         if cleanup_path:
             def _bg_cleanup(p_del: str):
-                for _ in range(20):
+                bak_p = (os.path.abspath(sys.executable) + ".bak") if getattr(sys, "frozen", False) else ""
+                for _ in range(60):
                     time.sleep(0.5)
                     try:
                         if os.path.isfile(p_del):
                             os.remove(p_del)
-                        if not os.path.exists(p_del):
+                        if bak_p and os.path.isfile(bak_p):
+                            os.remove(bak_p)
+                        if (not os.path.exists(p_del)) and (not bak_p or not os.path.exists(bak_p)):
                             break
                     except Exception:
                         pass
@@ -5584,10 +5737,10 @@ def main():
         sys.exit(0)
 
     w = MainWindow(viewer_startup=want_viewer)
+    w._sync_app_quit_policy()
     w.setup_ipc_server(IPC_SERVER_NAME)
     if want_viewer and launch_target:
         w.open_photo_in_viewer(launch_target)
-        w.show()
     else:
         w.show()
         if launch_target:

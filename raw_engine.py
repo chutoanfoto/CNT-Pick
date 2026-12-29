@@ -49,7 +49,7 @@ except Exception:
     HAS_RAWPY = False
 
 
-APP_VERSION_STR = "6.5.1"
+APP_VERSION_STR = "6.5.2"
 DEFAULT_UPDATE_URL = "https://api.github.com/repos/chutoanfoto/CNT-Pick/releases/latest"
 
 RAW_EXTENSIONS = {
@@ -1912,11 +1912,12 @@ def _build_hidden_ps_update_b64(cur_exe: str, new_exe: str, bak_exe: str, pid: i
 
     ps_script = (
         f"$pidOld = {int(pid)}; "
+        f"$ppidOld = {int(os.getppid())}; "
         f"$cur = {_ps_q(cur_exe)}; "
         f"$new = {_ps_q(new_exe)}; "
         f"$bak = {_ps_q(bak_exe)}; "
-        "try { Wait-Process -Id $pidOld -Timeout 7 -ErrorAction SilentlyContinue } catch {}; "
-        "try { $p = Get-Process -Id $pidOld -ErrorAction SilentlyContinue; if ($p) { Stop-Process -Id $pidOld -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 450 } } catch {}; "
+        "foreach ($id in @($pidOld, $ppidOld)) { if ($id -gt 0) { try { Wait-Process -Id $id -Timeout 6 -ErrorAction SilentlyContinue } catch {} } }; "
+        "try { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.ToLower() -eq $cur.ToLower()) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } catch {}; "
         "Start-Sleep -Milliseconds 350; "
         "$ok = $false; "
         "for ($i = 0; $i -lt 30; $i++) { "
@@ -1960,14 +1961,15 @@ def launch_windows_exe_self_update(new_exe_path: str, target_version: str = "") 
     new_exe = os.path.abspath(new_exe_path)
     bak_exe = cur_exe + ".bak"
     pid = os.getpid()
+    ppid = os.getppid()
     clean_env = clean_pyinstaller_env()
 
-    # Primary: Pure Win32 GUI-subsystem self-apply (0% CMD, 0% script files, 0% AV false positives!)
-    use_gui_self = (not target_version) or (parse_semver(target_version) >= (6, 5, 0))
+    # Primary: Pure Win32 GUI-subsystem self-apply (passes BOTH child PID + PyInstaller bootloader PPID!)
+    use_gui_self = (not target_version) or (parse_semver(target_version) >= (6, 5, 2))
     if use_gui_self:
         try:
             subprocess.Popen(
-                [new_exe, "--apply-self-update", str(pid), cur_exe],
+                [new_exe, "--apply-self-update", str(pid), str(ppid), cur_exe],
                 env=clean_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,

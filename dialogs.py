@@ -1449,10 +1449,10 @@ class SettingsDialog(QDialog):
         self.nav_grp = QButtonGroup(self)
         tabs = [
             ("palette",  "Giao diện",             "#38bdf8", 0),
-            ("sliders",  "Chọn ảnh & RAW nét",    "#facc15", 1),
+            ("sliders",  "Chọn ảnh && RAW nét",    "#facc15", 1),
             ("edit_app", "Ứng dụng chỉnh sửa",    "#a78bfa", 2),
-            ("ai_chip",  "Hệ thống, AI & Xem ảnh","#4ade80", 3),
-            ("info",     "Giới thiệu & bản quyền", "#94a3b8", 4),
+            ("ai_chip",  "Hệ thống, AI && Xem ảnh","#4ade80", 3),
+            ("info",     "Giới thiệu && bản quyền", "#94a3b8", 4),
         ]
         for ic_nm, label, ic_col, idx in tabs:
             b = QPushButton("  " + label)
@@ -1483,7 +1483,7 @@ class SettingsDialog(QDialog):
 
         foot = QHBoxLayout()
         foot.addStretch()
-        btn_close = QPushButton("Lưu & Đóng")
+        btn_close = QPushButton("Lưu && Đóng")
         btn_close.setObjectName("AccentBtn")
         btn_close.clicked.connect(self._save_and_close)
         foot.addWidget(btn_close)
@@ -1798,7 +1798,7 @@ class SettingsDialog(QDialog):
         lay.addWidget(c_win)
 
         r_clr = QHBoxLayout()
-        b_clr = QPushButton("Xoá cache thumbnail & RAM RAW")
+        b_clr = QPushButton("Xoá cache thumbnail && RAM RAW")
         b_clr.clicked.connect(self._clear_cache)
         lbl_v = QLabel(f"Phiên bản {reng.APP_VERSION_STR} · LibRaw: {'✓ Sẵn sàng' if reng.HAS_RAWPY else '⚠ Chưa cài rawpy'}")
         lbl_v.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -1815,7 +1815,7 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        t = QLabel("Giới thiệu & bản quyền")
+        t = QLabel("Giới thiệu && bản quyền")
         t.setStyleSheet("font-size: 16px; font-weight: 800;")
         lay.addWidget(t)
 
@@ -1860,7 +1860,10 @@ class SettingsDialog(QDialog):
         ok, msg = qdev.register_windows_image_viewer()
         if ok:
             self.chk_min_tray.setChecked(True)
+            self.chk_autostart_tray.setChecked(True)
             self.cfg["minimize_to_tray"] = True
+            self.cfg["autostart_tray"] = True
+            qdev.set_windows_autostart(True)
             self.lbl_win_viewer.setText("✓ Đã đăng ký trình xem ảnh Windows (JPG / PNG / RAW + menu chuột phải)")
             self.lbl_win_viewer.setStyleSheet("font-weight: 700; font-size: 11.5px; color: #4ade80; border: none; background: transparent;")
             QMessageBox.information(self, "Đăng ký trình xem ảnh thành công", msg)
